@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Only this site's own files and Google's sign-in can run here. connect-src is
+     broad because each person enters their own Worker address. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data: https://*.googleusercontent.com; font-src 'self'; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src https://accounts.google.com/gsi/; base-uri 'none'; form-action 'none'">
+<title>Consideration Calendar</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231b7f45'/%3E%3Cpath d='M8 17l5.5 5.5L24 10.5' stroke='%23fff' stroke-width='4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<meta name="theme-color" content="#ffdfe6">
+<link rel="stylesheet" href="css/styles.css">
+<script src="js/theme.js"></script>
+</head>
+<body>
+<svg hidden><symbol id="check" viewBox="0 0 24 24"><path d="M4 12.5l5.5 5.5L20 6.5"/></symbol><symbol id="x" viewBox="0 0 24 24"><path d="M5.5 5.5l13 13M18.5 5.5l-13 13"/></symbol></svg>
+<header id="band">
+  <div class="head">
+    <h1 id="title" aria-live="polite"></h1>
+    <button type="button" id="prev"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <button type="button" id="next"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+    <button type="button" id="zoom"></button>
+  </div>
+</header>
+<div id="banner" role="status" hidden><span id="banner-text"></span><button type="button" id="banner-button"></button></div>
+<main>
+  <section class="book" aria-labelledby="title">
+    <div class="sums">
+      <p id="sum"></p>
+      <div class="tools">
+        <button type="button" id="open-how" title="How to use this app" aria-label="How to use this app"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.4a2.8 2.8 0 1 1 4.2 2.4c-1 .6-1.5 1.1-1.5 2.1M12 17.1v.1"/></svg><span>How to use this app</span></button>
+        <button type="button" id="open-mind" title="Keep this in mind" aria-label="Keep this in mind"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5S3 15.2 3 8.9A4.9 4.9 0 0 1 12 6.2a4.9 4.9 0 0 1 9 2.7c0 6.3-9 11.6-9 11.6z"/></svg><span>Keep this in mind</span></button>
+        <button type="button" id="open-settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h9M18 7h3M3 17h3M12 17h9"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></svg><span>Settings</span></button>
+      </div>
+    </div>
+    <div id="month"><div class="week" id="week" aria-hidden="true"></div><div id="days"></div></div>
+    <div id="year" hidden></div>
+  </section>
+  <section class="log" aria-labelledby="dayname">
+    <h2 id="dayname"></h2>
+    <ul id="list"></ul>
+    <button type="button" id="sync-state"></button>
+  </section>
+  <div class="dock">
+    <p id="other" hidden><span></span><button type="button" id="back">Back to today</button></p>
+    <div class="pair">
+      <button type="button" id="add-check" aria-label="Someone asked how you were"><svg aria-hidden="true"><use href="#check"/></svg></button>
+      <button type="button" id="add-x" class="x" aria-label="Someone just wanted something"><svg aria-hidden="true"><use href="#x"/></svg></button>
+    </div>
+  </div>
+</main>
+
+<dialog id="write" aria-labelledby="ask">
+  <form id="entry-form">
+    <h2 id="ask"></h2><p id="when"></p>
+    <textarea id="comment" maxlength="2000" aria-label="Comment" autocomplete="off" autofocus></textarea>
+    <p id="err" role="alert"></p>
+    <div class="acts"><button type="button" id="cancel">Cancel</button><button type="button" id="del">Delete</button><button id="ok">OK</button></div>
+  </form>
+</dialog>
+
+<dialog class="modal" id="how" aria-labelledby="how-title">
+  <h2 id="how-title" tabindex="-1" autofocus>How to use this app</h2>
+  <div class="read">
+    <p>Keep track of who asks how you’re doing, and means it, before they need something from you.</p>
+    <ul>
+      <li><strong>Tap the check</strong> when someone asks how you are and means it, before asking for anything or without asking at all.</li>
+      <li><strong>Tap the X</strong> when someone asks for a favor or needs something, with no concern for you.</li>
+      <li><strong>Add a comment</strong> if you’d like to remember who it was and what was said, then tap OK.</li>
+    </ul>
+    <p>Each day takes the color of what you recorded, and shows both if it had both. A number appears when there’s more than one.</p>
+    <ul>
+      <li><strong>Tap a day</strong> to see its entries below the calendar. While a past day is selected, the check and X add to that day.</li>
+      <li><strong>Tap an entry</strong> to change or delete it.</li>
+      <li><strong>Swipe or use the arrows</strong> to change months. <strong>Year</strong> shows all twelve at once.</li>
+    </ul>
+    <p>Your entries stay in this browser unless you set up sync in Settings. Synced entries are encrypted with a passphrase only you know. Settings also has themes and a backup.</p>
+  </div>
+  <div class="row"><button type="button" class="primary" data-close="how">Got it</button></div>
+</dialog>
+
+<dialog class="modal" id="mind" aria-labelledby="mind-title">
+  <h2 id="mind-title" tabindex="-1" autofocus>Keep this in mind</h2>
+  <div class="read">
+    <p>This app is meant to help you see the degree to which the people in your life instrumentalize you, treating you as a means to an end. There are many reasons someone might do that, though, and great care is owed to the people you hold nearest.</p>
+    <p>Start with yourself. If you aren’t making the effort to check in on your friends and loved ones, or if you put favors before all else with them, then what you see here will tell you nothing. Those relationships are already built on shaky and convenient ground.</p>
+    <p>As you use this app, please remember that not everyone has your heart, and not everyone sees the world as you do. Give the people in your life the latitude to be themselves. You know who the loving but perhaps inattentive people in your circle are, just as you know who seeks to take advantage.</p>
+    <p>Please don’t use what you see here to judge anyone unfairly or without context.</p>
+  </div>
+  <div class="row"><button type="button" class="primary" data-close="mind">Close</button></div>
+</dialog>
+
+<!-- Account setup. js/auth.js fills it in. -->
+<dialog class="modal" id="modal-account" aria-labelledby="account-title">
+  <h2 id="account-title"></h2>
+  <div id="account-body" class="stack"></div>
+</dialog>
+
+<dialog class="modal" id="modal-passphrase" aria-labelledby="pass-title">
+  <form id="pass-form" class="stack">
+    <h2 id="pass-title"></h2>
+    <p id="pass-intro"></p>
+    <input type="text" autocomplete="username" value="Consideration Calendar" hidden>
+    <label for="pass-1">Passphrase</label>
+    <input id="pass-1" type="password" autocapitalize="off" spellcheck="false">
+    <div id="pass-confirm" class="stack">
+      <label for="pass-2">Type it again</label>
+      <input id="pass-2" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false">
+      <p class="hint">Nobody can recover a forgotten passphrase, so keep it in a password manager.</p>
+    </div>
+    <label class="check-row"><input type="checkbox" id="pass-show"> Show passphrase</label>
+    <p id="pass-error" class="error" role="alert"></p>
+    <div class="row">
+      <button type="button" id="pass-forgot" class="quiet">Forgot it?</button>
+      <button type="button" id="pass-later" class="quiet">Not now</button>
+      <button type="submit" id="pass-ok" class="primary">OK</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="modal" id="settings" aria-labelledby="settings-title">
+  <h2 id="settings-title" tabindex="-1" autofocus>Settings</h2>
+  <div class="segments" role="group" aria-label="Settings sections" id="settings-tabs">
+    <button type="button" data-panel="panel-general">General</button>
+    <button type="button" data-panel="panel-look">Look</button>
+    <button type="button" data-panel="panel-backup">Backup</button>
+  </div>
+  <div id="panel-general">
+  <section class="stack">
+    <h3>Account</h3>
+    <p id="settings-account"></p>
+    <div id="settings-token" class="stack">
+      <p class="hint">Use this token to load your calendar on another device. Treat it like a password.</p>
+      <div class="field-row"><code id="token-value"></code><button type="button" id="token-copy" class="quiet">Copy</button></div>
+    </div>
+    <button type="button" id="settings-setup" class="primary wide">Set up sync</button>
+    <button type="button" id="settings-sync" class="quiet wide">Sync now</button>
+    <button type="button" id="settings-upgrade" class="quiet wide">Move to Google sign-in</button>
+    <button type="button" id="settings-passphrase" class="quiet wide"></button>
+    <button type="button" id="settings-signout-all" class="quiet wide">Sign out on all devices</button>
+    <button type="button" id="settings-switch" class="quiet wide">Remove account from this device</button>
+  </section>
+  <section class="stack" id="settings-worker">
+    <h3>Worker address</h3>
+    <div class="field-row">
+      <input id="worker-url" type="url" inputmode="url" aria-label="Worker address" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://your-worker.workers.dev">
+      <button type="button" id="worker-save" class="quiet">Save</button>
+    </div>
+    <p class="hint">Saved in this browser only.</p>
+    <p id="worker-status" class="status" role="status"></p>
+  </section>
+  </div>
+  <section class="stack" id="panel-look">
+    <h3 id="l-mode">Light or dark</h3>
+    <div class="segments" role="group" aria-labelledby="l-mode" id="modes"><button type="button" data-mode="auto">Auto</button><button type="button" data-mode="light">Light</button><button type="button" data-mode="dark">Dark</button></div>
+    <h3 id="l-mixed">Days with both</h3>
+    <div class="segments" role="group" aria-labelledby="l-mixed" data-option="mixed"><button type="button" value="split">Split</button><button type="button" value="blue">Blue</button></div>
+    <h3 id="l-checks">Check shape</h3>
+    <div class="segments" role="group" aria-labelledby="l-checks" data-option="checks"><button type="button" value="round">Round</button><button type="button" value="square">Square</button></div>
+    <h3 id="l-theme">Theme</h3>
+    <div role="group" aria-labelledby="l-theme" id="schemes"></div>
+    <p class="hint">Auto follows this device. Saved in this browser only.</p>
+  </section>
+  <section class="stack" id="panel-backup">
+    <h3>Backup</h3>
+    <p class="hint">Contains every entry as readable, unencrypted text.</p>
+    <button type="button" id="backup-download" class="quiet wide">Download backup</button>
+  </section>
+  <div class="row"><button type="button" id="settings-close" class="quiet">Close</button></div>
+</dialog>
+
+<dialog class="modal" id="modal-confirm" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-text"></p>
+  <div class="row">
+    <button type="button" id="confirm-cancel" class="quiet" autofocus>Cancel</button>
+    <button type="button" id="confirm-ok" class="danger"></button>
+  </div>
+</dialog>
+
+<div id="toast" role="status" popover="manual"><span id="toast-text"></span><button type="button" id="toast-undo">Undo</button></div>
+
+<script src="js/auth.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
