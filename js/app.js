@@ -4,19 +4,26 @@
  *
  * App.data is this device's copy, mirrored in localStorage:
  *   authMethod, userToken, workerUrl, linkedGoogle   account; never synced
- *   items       { [id]: { id, type: 'check' | 'x', day, at, comment, updatedAt } }
+ *   items       { [id]: { id, type: 'check' | 'x', day, at, comment, person, updatedAt } }
+ *   contacts    { [id]: { id, name, relationship, style, updatedAt } }
+ *   checkins    { [id]: { id, person, day, at, comment, updatedAt } }, the person reaching out
+ *   prefs       { [id]: { id, on, updatedAt } }, settings that follow the account
  *   tombstones  { [id]: deletedAt }, so that deletions reach other devices
+ * "person" is a contact's id, or '' if none was given. It may name a contact
+ * that has since been deleted, which counts as none.
  *
  * Every sync pulls and merges before it pushes, so a device that has been
  * asleep can't write old entries over newer ones.
  */
 {
   // Keys share one prefix because other apps may live on the same web address.
-  const DATA_KEY  = 'consideration_data';
+  const DATA_KEY  = 'consideration_data_2';
+  const V1_KEY    = 'consideration_data';       // version 1, before contacts
   const DEK_KEY   = 'consideration_data_key';
   const DIRTY_KEY = 'consideration_unsynced';
   const REG_KEY   = 'consideration_registered';
 
+  const DATA_VERSION   = 2;                        // raise when older apps would lose newer data
   const E2E_FORMAT     = 'consideration-e2e-v1';   // must match worker.js
   const PBKDF2_ITER    = 600_000;
   const MIN_PASSPHRASE = 10;
@@ -27,9 +34,10 @@
 
   const SAVE_ERROR = 'This browser refused to save that, so it was not recorded.';
   const TYPES = {
-    check: { title: 'Someone asked how you were', hint: 'Who was it, and what did they say?' },
-    x: { title: 'Someone just wanted something', hint: 'Who was it, and what did they want?' },
+    check: { title: 'Someone asked how you were', prompt: 'What did they say?' },
+    x: { title: 'Someone just wanted something', prompt: 'What did they want?' },
   };
+  const STYLES = { warm: 'Warm', even: 'Even', reserved: 'Reserved', distant: 'Distant' };
 
   const $ = id => document.getElementById(id);
   const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -39,7 +47,7 @@
     remove(k) { try { localStorage.removeItem(k); } catch {} },
   };
 
-  const guestData = () => ({ authMethod: 'guest', userToken: '', workerUrl: '', linkedGoogle: null, items: {}, tombstones: {} });
+  const guestData = () => ({ authMethod: 'guest', userToken: '', workerUrl: '', linkedGoogle: null, items: {}, contacts: {}, checkins: {}, prefs: {}, tombstones: {} });
   const App = {
     data: guestData(),
     sync: 'idle',        // idle | busy | ok | offline | failed | locked | signed-out
@@ -67,36 +75,50 @@
   const dayName = key => (key === today() ? 'Today' : format(fromKey(key), { weekday: 'long', month: 'long', day: 'numeric' }));
 
   // ── Merging ─────────────────────────────────────────────────────
-  // Rebuilds an entry field by field, so malformed data is dropped and every
-  // device writes an entry the same way.
-  function cleanEntry(e) {
-    if (!isObj(e) || typeof e.id !== 'string' || !Object.hasOwn(TYPES, e.type) || !/^\d{4}-\d\d-\d\d$/.test(e.day)
-      || Number.isNaN(Date.parse(e.at)) || !Number.isFinite(e.updatedAt)) return null;
-    return { id: e.id, type: e.type, day: e.day, at: e.at, comment: String(e.comment ?? '').slice(0, MAX_COMMENT), updatedAt: e.updatedAt };
-  }
+  // Each collection has a function that rebuilds a record field by field, so
+  // malformed data is dropped and every device writes a record the same way.
+  const text = (v, max) => String(v ?? '').slice(0, max);
+  const isRecord = r => isObj(r) && typeof r.id === 'string' && Number.isFinite(r.updatedAt);
+  const isDated  = r => isRecord(r) && /^\d{4}-\d\d-\d\d$/.test(r.day) && !Number.isNaN(Date.parse(r.at));
+  const CLEAN = {
+    items: r => (isDated(r) && Object.hasOwn(TYPES, r.type)
+      ? { id: r.id, type: r.type, day: r.day, at: r.at, comment: text(r.comment, MAX_COMMENT), person: text(r.person, 64), updatedAt: r.updatedAt } : null),
+    contacts: r => (isRecord(r) && text(r.name, 80).trim()
+      ? { id: r.id, name: text(r.name, 80).trim(), relationship: text(r.relationship, 60).trim(), style: Object.hasOwn(STYLES, r.style) ? r.style : '', updatedAt: r.updatedAt } : null),
+    checkins: r => (isDated(r) && r.person
+      ? { id: r.id, person: text(r.person, 64), day: r.day, at: r.at, comment: text(r.comment, MAX_COMMENT), updatedAt: r.updatedAt } : null),
+    prefs: r => (isRecord(r) ? { id: r.id, on: r.on === true, updatedAt: r.updatedAt } : null),
+  };
+  const COLLECTIONS = Object.keys(CLEAN);
 
-  // The latest edit of an entry wins. A deletion wins over anything older than it.
+  // The latest edit of a record wins. A deletion wins over anything older than it.
   function merge(a, b) {
     const oldest = Date.now() - TOMBSTONE_DAYS * 864e5;
-    const items = {}, tombstones = {};
+    const tombstones = {}, out = { tombstones };
     for (const side of [a, b]) {
       for (const [id, t] of Object.entries(side.tombstones ?? {})) {
         if (t > oldest && t > (tombstones[id] ?? 0)) tombstones[id] = t;
       }
-      for (const raw of Object.values(side.items ?? {})) {
-        const e = cleanEntry(raw), have = e && items[e.id];
-        if (!e) continue;
-        if (!have || e.updatedAt > have.updatedAt
-          || (e.updatedAt === have.updatedAt && JSON.stringify(e) > JSON.stringify(have))) items[e.id] = e;
+    }
+    for (const name of COLLECTIONS) {
+      const merged = out[name] = {};
+      for (const side of [a, b]) {
+        for (const raw of Object.values(side[name] ?? {})) {
+          const r = CLEAN[name](raw), have = r && merged[r.id];
+          if (!r) continue;
+          if (!have || r.updatedAt > have.updatedAt
+            || (r.updatedAt === have.updatedAt && JSON.stringify(r) > JSON.stringify(have))) merged[r.id] = r;
+        }
+      }
+      for (const id of Object.keys(merged)) {
+        if ((tombstones[id] ?? 0) >= merged[id].updatedAt) delete merged[id];
+        else delete tombstones[id];
       }
     }
-    for (const id of Object.keys(items)) {
-      if ((tombstones[id] ?? 0) >= items[id].updatedAt) delete items[id];
-      else delete tombstones[id];
-    }
-    return { items, tombstones };
+    return out;
   }
-  const fingerprint = d => JSON.stringify([d.items ?? {}, d.tombstones ?? {}].map(o => Object.entries(o).sort(([x], [y]) => (x < y ? -1 : 1))));
+  const synced = d => Object.fromEntries([...COLLECTIONS, 'tombstones'].map(name => [name, d[name] ?? {}]));
+  const fingerprint = d => JSON.stringify(Object.values(synced(d)).map(o => Object.entries(o).sort(([x], [y]) => (x < y ? -1 : 1))));
 
   // ── Saving on this device ───────────────────────────────────────
   const save = () => ls.set(DATA_KEY, App.data);
@@ -105,7 +127,7 @@
   // Every edit goes through here. Resolves the edit against what other tabs
   // saved, and undoes it if this browser can't store it.
   function commit(edit) {
-    const before = { items: App.data.items, tombstones: App.data.tombstones };
+    const before = synced(App.data);
     const stored = ls.get(DATA_KEY);
     Object.assign(App.data, merge(before, sameAccount(stored) ? stored : {}));
     edit(App.data);
@@ -115,15 +137,16 @@
     scheduleSync();
     return true;
   }
-  const putEntry = e => commit(d => {
-    const last = Math.max(d.items[e.id]?.updatedAt ?? 0, d.tombstones[e.id] ?? 0);
-    d.items[e.id] = { ...e, updatedAt: Math.max(Date.now(), last + 1) };
-    delete d.tombstones[e.id];
-  });
-  const removeEntry = id => commit(d => {
-    d.tombstones[id] = Math.max(Date.now(), d.items[id]?.updatedAt ?? 0);
-    delete d.items[id];
-  });
+  // Used inside commit(), so that several changes are saved or undone together.
+  function put(d, name, record) {
+    const last = Math.max(d[name][record.id]?.updatedAt ?? 0, d.tombstones[record.id] ?? 0);
+    d[name][record.id] = { ...record, updatedAt: Math.max(Date.now(), last + 1) };
+    delete d.tombstones[record.id];
+  }
+  function drop(d, name, id) {
+    d.tombstones[id] = Math.max(Date.now(), d[name][id]?.updatedAt ?? 0);
+    delete d[name][id];
+  }
 
   // Survives closing the page. The number lets a push clear the flag only if
   // nothing changed while it was on its way.
@@ -163,9 +186,9 @@
   }
   const importDek = dek => crypto.subtle.importKey('raw', fromB64(dek.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
 
-  async function seal({ items, tombstones }, dek) {
+  async function seal(d, dek) {
     const iv = random(12);
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: dataAad(dek.keyId) }, await importDek(dek), te.encode(JSON.stringify({ items, tombstones })));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: dataAad(dek.keyId) }, await importDek(dek), te.encode(JSON.stringify({ v: DATA_VERSION, ...synced(d) })));
     return { format: E2E_FORMAT, keyId: dek.keyId, wrapAt: dek.wrapAt, kdf: dek.kdf, wrap: dek.wrap, data: { iv: toB64(iv), ct: toB64(ct) } };
   }
   async function unseal(env, dek) {
@@ -217,6 +240,7 @@
       let theirs;
       try { theirs = await unseal(remote, dek); } catch { return syncFailed({ status: 200, data: { error: 'The synced copy is damaged or was changed. Nothing here was touched.' } }); }
       if (!current()) return false;
+      if (theirs.v > DATA_VERSION) return syncFailed({ status: 200, data: { error: 'Another device uses a newer version of this app. Reload this page to update.' } });
       // The passphrase was changed on another device.
       if (remote.wrapAt > dek.wrapAt) {
         dek = { ...dek, kdf: remote.kdf, wrap: remote.wrap, wrapAt: remote.wrapAt };
@@ -225,7 +249,7 @@
       const before = fingerprint(App.data);
       Object.assign(App.data, merge(App.data, theirs));
       if (fingerprint(App.data) !== before) { save(); render(); }
-      // Compared with what the Worker holds, so an entry it lost is sent again.
+      // Compared with what the Worker holds, so anything it lost is sent again.
       mustPush = dek.wrapAt > remote.wrapAt || fingerprint(App.data) !== fingerprint(theirs);
     }
     if (!dek) return needPassphrase('set');
@@ -334,7 +358,7 @@
   let view = firstOfMonth(new Date());
   let yearly = false;
   let renderedDay = today();
-  let draft = null;                   // { type, day, entry | null } while the comment screen is open
+  let draft = null;                   // see openWrite(); set while the comment screen is open
   let closing = false;
 
   const entries = () => Object.values(App.data.items);
@@ -343,6 +367,9 @@
     for (const e of entries()) (days[e.day] ??= { check: 0, x: 0 })[e.type]++;
     return days;
   }
+  // Off unless turned on in Settings. Off only hides check-ins; they stay saved and synced.
+  const CHECKINS_PREF = 'show-checkins';
+  const showsCheckins = () => App.data.prefs[CHECKINS_PREF]?.on === true;
   const kind = c => (c?.check && c.x ? 'both' : c?.check ? 'check' : c?.x ? 'x' : '');
 
   function render() {
@@ -378,6 +405,8 @@
       if (focused) document.querySelector(`[data-day="${focused}"]`)?.focus({ preventScroll: true });
     }
     renderEntries(now);
+    renderPeople();
+    $('show-checkins').checked = showsCheckins();   // may have changed on another device
   }
 
   function dayTile(key, number, count, now) {
@@ -426,15 +455,22 @@
     })]));
   }
 
+  const contactOf = record => App.data.contacts[record.person] ?? null;
+
+  // One entry or check-in. On a contact's page the name is replaced by the date.
+  function recordRow(record, label, time = '') {
+    const type = record.type ?? 'out';
+    const words = el('div', {}, ...(label ? [el('strong', { textContent: label })] : []));
+    if (record.comment || !label) words.append(el('p', { textContent: record.comment || 'No comment', className: record.comment ? '' : 'soft' }));
+    const row = el('button', { type: 'button', title: 'Edit' }, el('i', { className: `dot ${type}` }), words, el('time', { textContent: time }));
+    row.dataset.record = record.id;
+    row.addEventListener('click', () => openWrite({ type, record, from: row }));
+    return el('li', {}, row);
+  }
   function entryRow(entry) {
     const at = new Date(entry.at);
-    const time = dayKey(at) === entry.day ? at.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : 'Added later';
-    const row = el('button', { type: 'button', title: 'Edit' },
-      el('i', { className: `dot ${entry.type}` }),
-      el('p', { textContent: entry.comment || 'No comment', className: entry.comment ? '' : 'soft' }),
-      el('time', { textContent: time }));
-    row.addEventListener('click', () => openEntry(entry.type, row, entry));
-    return el('li', {}, row);
+    return recordRow(entry, contactOf(entry)?.name ?? '',
+      dayKey(at) === entry.day ? at.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : 'Added later');
   }
 
   function select(day) { selected = day; render(); }
@@ -473,27 +509,68 @@
   const isRound = type => type === 'check' && document.documentElement.dataset.checks !== 'square';
   const grow = (from, to, extra) => $('write').animate({ clipPath: [from, to] }, { duration: 340, easing: 'cubic-bezier(.3,.8,.3,1)', ...extra });
 
-  function openEntry(type, from, entry = null) {
+  // type: 'check', 'x', or 'out' for your own check-in on a contact.
+  // record: the one being edited, or null for a new one.
+  function openWrite({ type, record = null, person = record?.person ?? '', from }) {
     if (closing) return;
-    draft = { type, entry, day: entry?.day ?? selected };
+    const checkin = type === 'out', contact = App.data.contacts[person];
+    draft = { type, record, name: checkin ? 'checkins' : 'items', day: record?.day ?? (checkin ? today() : selected), person: contact ? person : '' };
     $('write').className = type;
-    $('ask').textContent = TYPES[type].title;
-    $('when').textContent = dayName(draft.day);
-    $('comment').placeholder = TYPES[type].hint;
-    $('comment').value = entry?.comment ?? '';
+    $('ask').textContent = checkin ? `You checked in on ${contact?.name ?? 'someone'}` : TYPES[type].title;
+    $('when').textContent = checkin ? '' : dayName(draft.day);
+    $('who-field').hidden = checkin;
+    $('date-field').hidden = $('date').disabled = !checkin;
+    $('date').value = draft.day;
+    $('date').max = today();
+    $('comment-label').textContent = checkin ? 'How did it go?' : TYPES[type].prompt;
+    $('who').value = contact?.name ?? '';
+    $('comment').value = record?.comment ?? '';
     $('err').textContent = '';
-    $('del').hidden = !entry;
+    $('del').hidden = !record;
+    renderWho();
     const start = outline(from, isRound(type) ? 95 : 14);
     $('write').showModal();
+    (checkin || record ? $('comment') : $('who')).focus();
     if (!reducedMotion.matches) grow(start, PAGE);
   }
 
-  async function closeEntry() {
-    const tile = document.querySelector(`[data-day="${draft.day}"]`);
+  // ── Who was it? ─────────────────────────────────────────────────
+  // Typing finds contacts. A name that matches nobody becomes a new contact on OK.
+  const fold = s => s.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+  const contacts = () => Object.values(App.data.contacts).sort((a, b) => a.name.localeCompare(b.name));
+  const named = name => contacts().filter(c => fold(c.name) === fold(name));
+
+  function renderWho() {
+    const typed = fold($('who').value), all = contacts();
+    let options = [];
+    if (draft.person) options = [];
+    else if (typed) options = all.filter(c => fold(c.name).includes(typed)).sort((a, b) => fold(b.name).startsWith(typed) - fold(a.name).startsWith(typed));
+    else {   // nothing typed yet: whoever came up most recently
+      const last = {};
+      for (const e of entries()) if (e.person && e.at > (last[e.person] ?? '')) last[e.person] = e.at;
+      options = all.sort((a, b) => (last[b.id] ?? '').localeCompare(last[a.id] ?? ''));
+    }
+    $('who-options').replaceChildren(...options.slice(0, 8).map(c => {
+      const twin = named(c.name).length > 1 && c.relationship;
+      const b = el('button', { type: 'button', textContent: twin ? `${c.name}, ${c.relationship}` : c.name });
+      b.addEventListener('click', () => { draft.person = c.id; $('who').value = c.name; $('err').textContent = ''; renderWho(); $('comment').focus(); });
+      return b;
+    }));
+    $('who-options').hidden = !options.length;
+    $('who-hint').textContent = typed && !draft.person && !named(typed).length ? 'New name. They’ll be added to your contacts.' : '';
+  }
+  $('who').addEventListener('input', () => { draft.person = ''; renderWho(); });
+  $('who').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); $('comment').focus(); }
+  });
+
+  async function closeWrite() {
+    const target = [...document.querySelectorAll(`[data-record="${draft.saved ?? draft.record?.id}"], [data-day="${draft.day}"]`)]
+      .filter(n => n.offsetParent).sort((a, b) => ('day' in b.dataset) - ('day' in a.dataset))[0];
     closing = true;
     try {
-      if (tile && !reducedMotion.matches) {
-        const shrink = grow(PAGE, outline(tile, isRound(draft.type) ? 30 : 4), { fill: 'forwards' });
+      if (target && !reducedMotion.matches) {
+        const shrink = grow(PAGE, outline(target, isRound(draft.type) ? 30 : 4), { fill: 'forwards' });
         await shrink.finished;
         $('write').close();
         shrink.cancel();
@@ -504,30 +581,158 @@
     closing = false;
   }
 
+  const undoable = (message, undo) => toast(message, () => { if (!commit(undo)) toast(SAVE_ERROR); });
+
   $('entry-form').addEventListener('submit', e => {
     e.preventDefault();
     if (!draft || closing) return;   // a double tap on OK must not save twice
-    const { type, day, entry } = draft, comment = $('comment').value.trim();
-    const id = entry?.id ?? crypto.randomUUID();
-    const ok = putEntry(entry ? { ...(App.data.items[id] ?? entry), comment } : { id, type, day, at: new Date().toISOString(), comment });
+    const { type, name, record } = draft, comment = $('comment').value.trim();
+    let { person, day } = draft, added = null;
+    if (name === 'checkins') {
+      day = $('date').value;
+      if (!day || day > today()) { $('err').textContent = 'Choose today or an earlier day.'; return; }
+    } else if (!person && $('who').value.trim()) {
+      const matches = named($('who').value);
+      if (matches.length > 1) { $('err').textContent = 'You have more than one contact with that name. Tap the one you mean.'; return; }
+      if (!matches.length) added = { id: crypto.randomUUID(), name: $('who').value.trim().replace(/\s+/g, ' '), relationship: '', style: '' };
+      person = (matches[0] ?? added).id;
+    }
+    const id = record?.id ?? crypto.randomUUID();
+    const base = App.data[name][id] ?? record ?? { id, at: new Date().toISOString(), ...(name === 'items' && { type }) };
+    const ok = commit(d => {
+      if (added) put(d, 'contacts', added);
+      put(d, name, { ...base, day, person, comment });
+    });
     if (!ok) { $('err').textContent = SAVE_ERROR; return; }
-    view = firstOfMonth(fromKey(day));
-    yearly = false;
-    render();
-    closeEntry();
-    if (!entry) toast(day === today() ? 'Added to today' : `Added to ${shortDay(day)}`, () => { if (!removeEntry(id)) toast(SAVE_ERROR); });
+    draft.saved = id;
+    if (name === 'items' && !record) { view = firstOfMonth(fromKey(day)); yearly = false; render(); }
+    closeWrite();
+    if (record) return;
+    undoable(name === 'checkins' ? 'Check-in added' : day === today() ? 'Added to today' : `Added to ${shortDay(day)}`, d => {
+      drop(d, name, id);
+      // Take back a contact this created, unless it has been used since.
+      if (added && d.contacts[added.id] && ![...Object.values(d.items), ...Object.values(d.checkins)].some(r => r.person === added.id)) drop(d, 'contacts', added.id);
+    });
   });
   $('del').addEventListener('click', () => {
-    if (!draft?.entry || closing) return;
-    const entry = App.data.items[draft.entry.id] ?? draft.entry;
-    if (!removeEntry(entry.id)) { $('err').textContent = SAVE_ERROR; return; }
-    closeEntry();
-    toast('Deleted', () => { if (!putEntry(entry)) toast(SAVE_ERROR); });
+    if (!draft?.record || closing) return;
+    const { name } = draft, record = App.data[name][draft.record.id] ?? draft.record;
+    if (!commit(d => drop(d, name, record.id))) { $('err').textContent = SAVE_ERROR; return; }
+    closeWrite();
+    undoable('Deleted', d => put(d, name, record));
   });
-  $('cancel').addEventListener('click', () => { if (!closing) closeEntry(); });
-  $('write').addEventListener('cancel', e => { e.preventDefault(); if (!closing) closeEntry(); });
+  $('cancel').addEventListener('click', () => { if (!closing) closeWrite(); });
+  $('write').addEventListener('cancel', e => { e.preventDefault(); if (!closing) closeWrite(); });
   $('comment').addEventListener('keydown', e => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('entry-form').requestSubmit();
+  });
+
+  // ── Contacts ────────────────────────────────────────────────────
+  let page = 'calendar';     // calendar | contacts | contact
+  let openContact = '';      // id of the contact whose page is open
+  let editing = null;        // the contact in the dialog, or null for a new one
+
+  // Views are addresses (#contacts, #contact-…), so the back button works.
+  function route() {
+    const hash = location.hash.slice(1);
+    openContact = hash.startsWith('contact-') ? hash.slice(8) : '';
+    page = openContact ? 'contact' : hash === 'contacts' ? 'contacts' : 'calendar';
+    if (page === 'contact' && !App.data.contacts[openContact]) { location.replace('#contacts'); return; }
+    for (const p of ['calendar', 'contacts', 'contact']) $(`view-${p}`).hidden = $(`head-${p}`).hidden = p !== page;
+    for (const t of ['calendar', 'contacts']) {
+      if ((page === 'calendar') === (t === 'calendar')) $(`tab-${t}`).setAttribute('aria-current', 'page');
+      else $(`tab-${t}`).removeAttribute('aria-current');
+    }
+    renderPeople();
+    scrollTo(0, 0);
+  }
+  addEventListener('hashchange', route);
+
+  const about = c => [c.relationship, c.style && `Usually ${STYLES[c.style].toLowerCase()}`].filter(Boolean).join(' · ');
+  const tally = (type, n) => el('span', {}, el('i', { className: `dot ${type}` }), String(n));
+
+  function renderPeople() {
+    if (page === 'contact') {
+      if (!App.data.contacts[openContact]) { location.replace('#contacts'); return; }   // deleted here or elsewhere
+      renderContact(App.data.contacts[openContact]);
+    }
+    if (page !== 'contacts') return;
+    const counts = {};
+    for (const e of entries()) if (e.person) (counts[e.person] ??= { check: 0, x: 0 })[e.type]++;
+    const list = contacts();
+    $('people').replaceChildren(...(list.length ? list.map(c => {
+      const n = counts[c.id] ?? { check: 0, x: 0 };
+      const row = el('a', { href: `#contact-${c.id}` },
+        el('span', {}, el('strong', { textContent: c.name }), el('span', { className: 'soft', textContent: about(c) })),
+        el('span', { className: 'tally' }, tally('check', n.check), tally('x', n.x)));
+      row.setAttribute('aria-label', `${c.name}. ${about(c)}. ${n.check} asked about you, ${n.x} just wanted something`);
+      return el('li', {}, row);
+    }) : [el('li', { className: 'soft', textContent: 'No contacts yet. Add someone with + New, or type a name when you tap the check or X.' })]));
+  }
+
+  function renderContact(c) {
+    const mine = entries().filter(e => e.person === c.id), shown = showsCheckins();
+    const out = shown ? Object.values(App.data.checkins).filter(r => r.person === c.id) : [];
+    $('check-in').hidden = !shown;
+    $('contact-name').textContent = c.name;
+    $('contact-about').textContent = about(c);
+    const figure = (type, n, label) => el('div', {}, el('b', {}, el('i', { className: `dot ${type}` }), String(n)), label);
+    $('figures').replaceChildren(
+      figure('check', mine.filter(e => e.type === 'check').length, 'asked about you'),
+      figure('x', mine.filter(e => e.type === 'x').length, 'just wanted something'),
+      ...(shown ? [figure('out', out.length, 'you checked in')] : []));
+    const history = [...mine, ...out].sort((a, b) => b.day.localeCompare(a.day) || b.at.localeCompare(a.at));
+    const thisYear = String(new Date().getFullYear());
+    const label = day => (day === today() ? 'Today' : format(fromKey(day), { month: 'short', day: 'numeric', ...(day.startsWith(thisYear) ? {} : { year: 'numeric' }) }));
+    $('history').replaceChildren(...(history.length ? history.map(r => recordRow(r, label(r.day)))
+      : [el('li', { className: 'soft', textContent: 'Nothing recorded with them yet.' })]));
+  }
+
+  function editContact(contact) {
+    editing = contact;
+    $('contact-title').textContent = contact ? 'Edit contact' : 'New contact';
+    $('c-name').value = contact?.name ?? '';
+    $('c-relationship').value = contact?.relationship ?? '';
+    $('c-style').value = contact?.style ?? '';
+    const known = ['Partner', 'Parent', 'Sibling', 'Child', 'Friend', 'Coworker', 'Neighbor', ...contacts().map(c => c.relationship)];
+    $('relationships').replaceChildren(...[...new Set(known.filter(Boolean))].map(value => el('option', { value })));
+    $('contact-delete').hidden = !contact;
+    $('contact-error').textContent = '';
+    openModal('contact-dialog');
+  }
+  $('c-style').append(new Option('Not set', ''), ...Object.entries(STYLES).map(([value, name]) => new Option(name, value)));
+  $('new-contact').addEventListener('click', () => editContact(null));
+  $('edit-contact').addEventListener('click', () => editContact(App.data.contacts[openContact]));
+  $('contact-cancel').addEventListener('click', () => closeModal('contact-dialog'));
+  $('check-in').addEventListener('click', e => openWrite({ type: 'out', person: openContact, from: e.currentTarget }));
+
+  $('contact-form').addEventListener('submit', e => {
+    e.preventDefault();
+    if (!$('contact-dialog').open) return;
+    const name = $('c-name').value.trim().replace(/\s+/g, ' '), relationship = $('c-relationship').value.trim();
+    if (!name) { $('contact-error').textContent = 'Enter a name.'; return; }
+    // Two people can share a name, but then something has to tell them apart.
+    if (named(name).some(c => c.id !== editing?.id && fold(c.relationship) === fold(relationship))) {
+      $('contact-error').textContent = `You already have ${name}${relationship ? ` (${relationship})` : ''}. Add a relationship or an initial to tell them apart.`;
+      return;
+    }
+    const contact = { id: editing?.id ?? crypto.randomUUID(), name, relationship, style: $('c-style').value };
+    if (!commit(d => put(d, 'contacts', contact))) { $('contact-error').textContent = SAVE_ERROR; return; }
+    closeModal('contact-dialog');
+    if (!editing) location.hash = `contact-${contact.id}`;
+  });
+
+  $('contact-delete').addEventListener('click', async () => {
+    const contact = editing, count = entries().filter(e => e.person === contact.id).length;
+    closeModal('contact-dialog');
+    const kept = count ? `${count === 1 ? 'The entry' : `The ${count} entries`} about them will stay in your calendar without a name. ` : '';
+    const theirs = () => Object.values(App.data.checkins).filter(r => r.person === contact.id);
+    const lost = theirs().length ? `Your check-ins with them${showsCheckins() ? '' : ', which are hidden now,'} will be deleted.` : '';
+    if (!await confirmFirst(`Delete ${contact.name}?`, `${kept}${lost}`.trim(), 'Delete')) return;
+    const checkins = theirs();
+    const ok = commit(d => { drop(d, 'contacts', contact.id); for (const r of checkins) drop(d, 'checkins', r.id); });
+    if (!ok) { toast(SAVE_ERROR); return; }
+    undoable(`Deleted ${contact.name}`, d => { put(d, 'contacts', contact); for (const r of checkins) put(d, 'checkins', r); });
   });
 
   // ── Passphrase ──────────────────────────────────────────────────
@@ -634,6 +839,10 @@
   $('settings-setup').addEventListener('click', () => { closeModal('settings'); Auth.showSetup(); });
   $('settings-upgrade').addEventListener('click', () => { closeModal('settings'); Auth.showUpgrade(); });
   $('settings-passphrase').addEventListener('click', () => { closeModal('settings'); openPassphrase(App.lock?.mode ?? 'change'); });
+  $('show-checkins').addEventListener('change', e => {
+    const on = e.target.checked;
+    if (!commit(d => put(d, 'prefs', { id: CHECKINS_PREF, on }))) { e.target.checked = !on; toast(SAVE_ERROR); }
+  });
   $('settings-sync').addEventListener('click', manualSync);
   $('token-copy').addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(App.data.userToken); toast('Token copied.'); } catch { toast('Couldn’t copy. Select the token and copy it by hand.'); }
@@ -668,7 +877,7 @@
   $('settings-switch').addEventListener('click', async () => {
     closeModal('settings');
     const token = App.data.authMethod === 'token';
-    const warning = unsynced() ? '\n\nSome entries here haven’t synced yet and will be lost.' : '';
+    const warning = unsynced() ? '\n\nSome changes here haven’t synced yet and will be lost.' : '';
     if (!await confirmFirst('Remove account from this device?',
       `This clears the calendar from this browser. The synced copy stays on your Worker. ${token ? 'To get back in you’ll need your token and passphrase, so save them first.' : 'To get back in, sign in with Google and enter your passphrase.'}${warning}`,
       'Remove')) return;
@@ -684,8 +893,8 @@
   });
 
   $('backup-download').addEventListener('click', () => {
-    const entries = Object.values(App.data.items).sort((a, b) => a.day.localeCompare(b.day) || a.at.localeCompare(b.at));
-    const url = URL.createObjectURL(new Blob([JSON.stringify({ app: 'Consideration Calendar', exportedAt: new Date().toISOString(), entries }, null, 2)], { type: 'application/json' }));
+    const list = entries().sort((a, b) => a.day.localeCompare(b.day) || a.at.localeCompare(b.at)).map(e => ({ ...e, name: contactOf(e)?.name ?? '' }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify({ app: 'Consideration Calendar', exportedAt: new Date().toISOString(), entries: list, contacts: contacts(), checkins: Object.values(App.data.checkins) }, null, 2)], { type: 'application/json' }));
     el('a', { href: url, download: `consideration-calendar-${today()}.json` }).click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
@@ -715,7 +924,7 @@
     },
   });
 
-  for (const type of Object.keys(TYPES)) $(`add-${type}`).addEventListener('click', e => openEntry(type, e.currentTarget));
+  for (const type of Object.keys(TYPES)) $(`add-${type}`).addEventListener('click', e => openWrite({ type, from: e.currentTarget }));
   $('open-how').addEventListener('click', () => openModal('how'));
   $('open-mind').addEventListener('click', () => openModal('mind'));
   for (const b of document.querySelectorAll('[data-close]')) b.addEventListener('click', () => closeModal(b.dataset.close));
@@ -746,7 +955,15 @@
   $('week').append(...Array.from({ length: 7 }, (_, i) =>
     el('span', { textContent: format(new Date(2026, 0, 4 + i), { weekday: 'short' }) })));
 
-  const stored = ls.get(DATA_KEY);
+  let stored = ls.get(DATA_KEY);
+  // Bring version 1 data over. It moves to a new key because a version 1 page
+  // left open in another tab would save over it without the contacts.
+  const v1 = ls.get(V1_KEY);
+  if (isObj(v1)) {
+    const same = !isObj(stored) || (stored.authMethod === v1.authMethod && stored.userToken === v1.userToken);
+    if (same) stored = { ...v1, ...stored, ...merge(v1, stored ?? {}) };
+    if (!same || ls.set(DATA_KEY, stored)) ls.remove(V1_KEY);
+  }
   if (isObj(stored)) {
     App.data = {
       authMethod: ['token', 'google'].includes(stored.authMethod) ? stored.authMethod : 'guest',
@@ -754,6 +971,7 @@
       linkedGoogle: isObj(stored.linkedGoogle) ? stored.linkedGoogle : null, ...merge(stored, {}),
     };
   }
+  route();
   render();
   renderSync();
   syncNow();
