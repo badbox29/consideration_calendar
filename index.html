@@ -9,8 +9,8 @@
 <title>Consideration Calendar</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231b7f45'/%3E%3Cpath d='M8 17l5.5 5.5L24 10.5' stroke='%23fff' stroke-width='4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <meta name="theme-color" content="#ffdfe6">
-<link rel="stylesheet" href="css/styles.css?v=2.1">
-<script src="js/theme.js?v=2.0"></script>
+<link rel="stylesheet" href="css/styles.css?v=3.1">
+<script src="js/theme.js?v=3.0"></script>
 </head>
 <body>
 <svg hidden><symbol id="check" viewBox="0 0 24 24"><path d="M4 12.5l5.5 5.5L20 6.5"/></symbol><symbol id="x" viewBox="0 0 24 24"><path d="M5.5 5.5l13 13M18.5 5.5l-13 13"/></symbol></svg>
@@ -18,6 +18,7 @@
   <div class="bar">
     <nav aria-label="Views"><a href="#calendar" id="tab-calendar">Calendar</a><a href="#contacts" id="tab-contacts">Contacts</a></nav>
     <div class="tools">
+    <a href="#reminders" id="open-reminders" title="Reminders"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 17V10.5a6.5 6.5 0 0 1 13 0V17l1.5 1.5H4zM10 21.3h4"/></svg><span>Reminders</span></a>
     <button type="button" id="open-how" title="How to use this app" aria-label="How to use this app"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.4a2.8 2.8 0 1 1 4.2 2.4c-1 .6-1.5 1.1-1.5 2.1M12 17.1v.1"/></svg><span>How to use this app</span></button>
     <button type="button" id="open-mind" title="Keep this in mind" aria-label="Keep this in mind"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5S3 15.2 3 8.9A4.9 4.9 0 0 1 12 6.2a4.9 4.9 0 0 1 9 2.7c0 6.3-9 11.6-9 11.6z"/></svg><span>Keep this in mind</span></button>
     <button type="button" id="open-settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h9M18 7h3M3 17h3M12 17h9"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></svg><span>Settings</span></button>
@@ -37,6 +38,9 @@
     <a href="#contacts" aria-label="All contacts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
     <h1 id="contact-name"></h1>
     <button type="button" id="edit-contact" class="pill">Edit</button>
+  </div>
+  <div class="head people" id="head-reminders" hidden>
+    <h1>Reminders</h1>
   </div>
 </header>
 <div id="banner" role="status" hidden><span id="banner-text"></span><button type="button" id="banner-button"></button></div>
@@ -69,10 +73,16 @@
 
 <div class="page" id="view-contact" hidden>
   <p id="contact-about" class="soft"></p>
+  <ul id="contact-dates" class="soft"></ul>
   <div class="figures" id="figures"></div>
   <button type="button" id="check-in" class="wide"><i class="dot out"></i>I checked in on them</button>
   <h2>History</h2>
   <ul id="history" class="list"></ul>
+</div>
+
+<div class="page" id="view-reminders" hidden>
+  <p id="notify-problem" class="error" role="status"></p>
+  <div id="reminder-list"></div>
 </div>
 </main>
 
@@ -107,7 +117,9 @@
       <li><strong>Tap an entry</strong> to change or delete it.</li>
       <li><strong>Swipe or use the arrows</strong> to change months. <strong>Year</strong> shows all twelve at once.</li>
     </ul>
-    <p><strong>Contacts</strong> gives each person a page with everything you’ve recorded about them. To keep track of your own side too, turn on <strong>Track when I check in on people</strong> in Settings. A button for it then appears on each contact’s page.</p>
+    <p><strong>Contacts</strong> gives each person a page with everything you’ve recorded about them. To keep track of your own side too, turn on <strong>Track when I check in on people</strong> in Settings, under People. A button for it then appears on each contact’s page.</p>
+    <p><strong>Reminders</strong> keep birthdays, anniversaries and any other yearly dates. Add them with <strong>Edit</strong> on a contact’s page. The bell at the top shows a dot when something is due. With check-ins turned on, you can also ask for a nudge when it’s been a while since you checked in on someone.</p>
+    <p>Once sync is set up, Settings can also send a notification to your phone on those days. It only says that you have a reminder, never who it’s for.</p>
     <p>Everything stays in this browser unless you set up sync in Settings. Synced data is encrypted with a passphrase only you know. Settings also has themes and a backup.</p>
   </div>
   <div class="row"><button type="button" class="primary" data-close="how">Got it</button></div>
@@ -135,6 +147,15 @@
     <label for="c-style">How they usually are with you</label>
     <select id="c-style"></select>
     <p class="hint">Their normal, so you can weigh a moment against it. A favor with no hello means less from someone who’s always reserved.</p>
+    <h3>Reminders</h3>
+    <p class="hint">These come around every year. The year is optional.</p>
+    <div id="c-reminders" class="stack"></div>
+    <button type="button" id="c-add-reminder" class="quiet">+ Another reminder</button>
+    <div id="c-nudge-field" class="stack">
+      <h3>Nudges</h3>
+      <label class="check-row"><input type="checkbox" id="c-nudge"> Nudge me when I haven’t checked in for a while</label>
+      <select id="c-every" aria-label="Nudge after"></select>
+    </div>
     <p id="contact-error" class="error" role="alert"></p>
     <div class="row">
       <button type="button" id="contact-delete" class="quiet">Delete</button>
@@ -177,6 +198,7 @@
   <div class="segments" role="group" aria-label="Settings sections" id="settings-tabs">
     <button type="button" data-panel="panel-general">General</button>
     <button type="button" data-panel="panel-look">Look</button>
+    <button type="button" data-panel="panel-people">People</button>
     <button type="button" data-panel="panel-backup">Backup</button>
   </div>
   <div id="panel-general">
@@ -194,11 +216,6 @@
     <button type="button" id="settings-signout-all" class="quiet wide">Sign out on all devices</button>
     <button type="button" id="settings-switch" class="quiet wide">Remove account from this device</button>
   </section>
-  <section class="stack">
-    <h3>Contacts</h3>
-    <label class="check-row"><input type="checkbox" id="show-checkins"> Track when I check in on people</label>
-    <p class="hint">Adds a button and a count to each contact’s page. Turning it off hides your check-ins without deleting them. This setting follows your account.</p>
-  </section>
   <section class="stack" id="settings-worker">
     <h3>Worker address</h3>
     <div class="field-row">
@@ -207,6 +224,44 @@
     </div>
     <p class="hint">Saved in this browser only.</p>
     <p id="worker-status" class="status" role="status"></p>
+  </section>
+  </div>
+  <div id="panel-people">
+  <section class="stack">
+    <h3>Contacts</h3>
+    <label class="check-row"><input type="checkbox" id="show-checkins"> Track when I check in on people</label>
+    <p class="hint">Adds a button and a count to each contact’s page. Turning it off hides your check-ins without deleting them. This setting follows your account.</p>
+    <label class="check-row"><input type="checkbox" id="show-nudges"> Nudge me when it’s been a while</label>
+    <div id="nudge-period" class="stack">
+      <label for="nudge-days">Usual time without a check-in</label>
+      <select id="nudge-days"></select>
+      <p class="hint">Nobody is included until you turn nudges on for them. Open a contact, tap Edit, and check the box there. You can give each person their own period.</p>
+    </div>
+  </section>
+  <section class="stack">
+    <h3>Daily notification</h3>
+    <p class="hint">Your Worker sends one message through <a href="https://ntfy.sh" target="_blank" rel="noopener">ntfy</a> on days when something is due. It only says “You have a reminder today.” Tapping it opens the Reminders screen here.</p>
+    <p id="notify-guest" class="hint">This needs sync. Set it up on the General tab first.</p>
+    <form id="notify-form" class="stack">
+      <label class="check-row"><input type="checkbox" id="n-on"> Send me a notification</label>
+      <div id="n-fields" class="stack">
+        <label for="n-time">Time</label>
+        <input type="time" id="n-time">
+        <label for="n-zone">Timezone</label>
+        <select id="n-zone"></select>
+        <label for="n-topic">Topic</label>
+        <div class="field-row"><input id="n-topic" class="mono" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" id="n-copy" class="quiet">Copy</button></div>
+        <p class="hint">Subscribe to this topic in the ntfy app. Anyone who knows it can read and send messages there, so keep the random one.</p>
+        <label for="n-server">ntfy server</label>
+        <input id="n-server" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <label for="n-token">Access token, if your server needs one</label>
+        <input id="n-token" type="password" maxlength="200" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <p class="hint"><strong>What isn’t encrypted:</strong> your Worker has to read the days to notify you on, the time, your timezone and these ntfy details. It never gets names, reasons, or which days are nudges. ntfy sees when each message is sent.</p>
+        <button type="button" id="n-test" class="quiet">Send a test</button>
+      </div>
+      <button id="n-save" class="primary">Save</button>
+      <p id="n-status" class="status" role="status"></p>
+    </form>
   </section>
   </div>
   <section class="stack" id="panel-look">
@@ -225,7 +280,7 @@
     <p class="hint">Contains every entry as readable, unencrypted text.</p>
     <button type="button" id="backup-download" class="quiet wide">Download backup</button>
   </section>
-  <div class="row"><button type="button" id="settings-close" class="quiet">Close</button></div>
+  <div class="row"><p id="app-version" class="hint"></p><button type="button" id="settings-close" class="quiet">Close</button></div>
 </dialog>
 
 <dialog class="modal" id="modal-confirm" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
@@ -239,7 +294,8 @@
 
 <div id="toast" role="status" popover="manual"><span id="toast-text"></span><button type="button" id="toast-undo">Undo</button></div>
 
-<script src="js/auth.js?v=2.0"></script>
-<script src="js/app.js?v=2.1"></script>
+<script src="js/auth.js?v=3.0"></script>
+<script src="js/reminders.js?v=3.0"></script>
+<script src="js/app.js?v=3.1"></script>
 </body>
 </html>

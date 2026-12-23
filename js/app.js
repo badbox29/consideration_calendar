@@ -1,13 +1,14 @@
 'use strict';
 /*
- * Calendar, local storage, encryption and sync.
+ * Calendar, contacts, reminders screen, local storage, encryption and sync.
  *
  * App.data is this device's copy, mirrored in localStorage:
  *   authMethod, userToken, workerUrl, linkedGoogle   account; never synced
  *   items       { [id]: { id, type: 'check' | 'x', day, at, comment, person, updatedAt } }
- *   contacts    { [id]: { id, name, relationship, style, updatedAt } }
+ *   contacts    { [id]: { id, name, relationship, style, nudge, every, updatedAt } }
  *   checkins    { [id]: { id, person, day, at, comment, updatedAt } }, the person reaching out
- *   prefs       { [id]: { id, on, updatedAt } }, settings that follow the account
+ *   reminders   { [id]: { id, person, type, label, month, day, year, notice, updatedAt } }, see reminders.js
+ *   prefs       { [id]: { id, on, …, updatedAt } }, settings that follow the account
  *   tombstones  { [id]: deletedAt }, so that deletions reach other devices
  * "person" is a contact's id, or '' if none was given. It may name a contact
  * that has since been deleted, which counts as none.
@@ -17,13 +18,14 @@
  */
 {
   // Keys share one prefix because other apps may live on the same web address.
-  const DATA_KEY  = 'consideration_data_2';
-  const V1_KEY    = 'consideration_data';       // version 1, before contacts
+  const DATA_KEY  = 'consideration_data_3';
+  const OLD_KEYS  = ['consideration_data_2', 'consideration_data'];   // versions 2 and 1
   const DEK_KEY   = 'consideration_data_key';
   const DIRTY_KEY = 'consideration_unsynced';
   const REG_KEY   = 'consideration_registered';
 
-  const DATA_VERSION   = 2;                        // raise when older apps would lose newer data
+  const APP_VERSION    = '3.1';                    // shown in Settings
+  const DATA_VERSION   = 4;                        // raise when older apps would lose newer data
   const E2E_FORMAT     = 'consideration-e2e-v1';   // must match worker.js
   const PBKDF2_ITER    = 600_000;
   const MIN_PASSPHRASE = 10;
@@ -47,7 +49,7 @@
     remove(k) { try { localStorage.removeItem(k); } catch {} },
   };
 
-  const guestData = () => ({ authMethod: 'guest', userToken: '', workerUrl: '', linkedGoogle: null, items: {}, contacts: {}, checkins: {}, prefs: {}, tombstones: {} });
+  const guestData = () => ({ authMethod: 'guest', userToken: '', workerUrl: '', linkedGoogle: null, items: {}, contacts: {}, checkins: {}, reminders: {}, prefs: {}, tombstones: {} });
   const App = {
     data: guestData(),
     sync: 'idle',        // idle | busy | ok | offline | failed | locked | signed-out
@@ -57,6 +59,7 @@
     pushTimer: 0,
     lock: null,          // { mode: 'set' | 'enter', remote } while sync waits for a passphrase
     lockDismissed: false,
+    notify: { state: '', error: '' },   // what the Worker last said about notifications
     replaceKeyId: null,  // "forgot it": the synced copy that may be overwritten
   };
   const isGuest  = () => App.data.authMethod === 'guest';
@@ -79,15 +82,25 @@
   // malformed data is dropped and every device writes a record the same way.
   const text = (v, max) => String(v ?? '').slice(0, max);
   const isRecord = r => isObj(r) && typeof r.id === 'string' && Number.isFinite(r.updatedAt);
-  const isDated  = r => isRecord(r) && /^\d{4}-\d\d-\d\d$/.test(r.day) && !Number.isNaN(Date.parse(r.at));
+  const isDay    = v => typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v);
+  const isDated  = r => isRecord(r) && isDay(r.day) && !Number.isNaN(Date.parse(r.at));
   const CLEAN = {
     items: r => (isDated(r) && Object.hasOwn(TYPES, r.type)
       ? { id: r.id, type: r.type, day: r.day, at: r.at, comment: text(r.comment, MAX_COMMENT), person: text(r.person, 64), updatedAt: r.updatedAt } : null),
     contacts: r => (isRecord(r) && text(r.name, 80).trim()
-      ? { id: r.id, name: text(r.name, 80).trim(), relationship: text(r.relationship, 60).trim(), style: Object.hasOwn(STYLES, r.style) ? r.style : '', updatedAt: r.updatedAt } : null),
+      ? { id: r.id, name: text(r.name, 80).trim(), relationship: text(r.relationship, 60).trim(), style: Object.hasOwn(STYLES, r.style) ? r.style : '',
+        nudge: isDay(r.nudge) ? r.nudge : '', every: Object.hasOwn(Reminders.PERIODS, r.every) ? Number(r.every) : 0, updatedAt: r.updatedAt } : null),
     checkins: r => (isDated(r) && r.person
       ? { id: r.id, person: text(r.person, 64), day: r.day, at: r.at, comment: text(r.comment, MAX_COMMENT), updatedAt: r.updatedAt } : null),
-    prefs: r => (isRecord(r) ? { id: r.id, on: r.on === true, updatedAt: r.updatedAt } : null),
+    reminders: r => (isRecord(r) && r.person && Object.hasOwn(Reminders.TYPES, r.type) && [r.month, r.day, r.year].every(Number.isInteger) && Reminders.valid(r)
+      ? { id: r.id, person: text(r.person, 64), type: r.type, label: text(r.label, 80).trim(), month: r.month, day: r.day, year: r.year, notice: Object.hasOwn(Reminders.NOTICES, r.notice) ? Number(r.notice) : 0, updatedAt: r.updatedAt } : null),
+    prefs: r => (isRecord(r) ? { id: r.id, on: r.on === true, ...PREF_FIELDS[r.id]?.(r), updatedAt: r.updatedAt } : null),
+  };
+  // What a setting holds besides on or off.
+  const PREF_FIELDS = {
+    nudges: r => ({ days: Object.hasOwn(Reminders.PERIODS, r.days) ? Number(r.days) : 30 }),
+    seen: r => ({ keys: (Array.isArray(r.keys) ? r.keys : []).slice(-300).map(k => text(k, 120)) }),
+    notify: r => ({ time: text(r.time, 5), tz: text(r.tz, 60), server: text(r.server, 300), topic: text(r.topic, 64), token: text(r.token, 200), url: text(r.url, 300) }),
   };
   const COLLECTIONS = Object.keys(CLEAN);
 
@@ -186,14 +199,24 @@
   }
   const importDek = dek => crypto.subtle.importKey('raw', fromB64(dek.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
 
+  // Version 1 pages don't check the data version. One that was still open would
+  // drop the contacts and every name, then upload what was left. This entry
+  // makes version 1 fail while reading, before it uploads: it calls String() on
+  // the comment, which throws. Later versions check "v" first, and stop there.
+  const V1_GUARD = 'stop-version-1';
+  const guard = { id: V1_GUARD, type: 'check', day: '2000-01-01', at: '2000-01-01T00:00:00.000Z', comment: { toString: null, valueOf: null }, updatedAt: 1 };
+
   async function seal(d, dek) {
-    const iv = random(12);
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: dataAad(dek.keyId) }, await importDek(dek), te.encode(JSON.stringify({ v: DATA_VERSION, ...synced(d) })));
+    const iv = random(12), data = synced(d);
+    data.items = { ...data.items, [V1_GUARD]: guard };
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: dataAad(dek.keyId) }, await importDek(dek), te.encode(JSON.stringify({ v: DATA_VERSION, ...data })));
     return { format: E2E_FORMAT, keyId: dek.keyId, wrapAt: dek.wrapAt, kdf: dek.kdf, wrap: dek.wrap, data: { iv: toB64(iv), ct: toB64(ct) } };
   }
   async function unseal(env, dek) {
-    return JSON.parse(td.decode(await crypto.subtle.decrypt(
+    const data = JSON.parse(td.decode(await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: fromB64(env.data.iv), additionalData: dataAad(env.keyId) }, await importDek(dek), fromB64(env.data.ct))));
+    delete data.items?.[V1_GUARD];
+    return data;
   }
 
   // ── Sync ────────────────────────────────────────────────────────
@@ -250,7 +273,8 @@
       Object.assign(App.data, merge(App.data, theirs));
       if (fingerprint(App.data) !== before) { save(); render(); }
       // Compared with what the Worker holds, so anything it lost is sent again.
-      mustPush = dek.wrapAt > remote.wrapAt || fingerprint(App.data) !== fingerprint(theirs);
+      // A copy from an older version is replaced, which adds the guard above.
+      mustPush = theirs.v !== DATA_VERSION || dek.wrapAt > remote.wrapAt || fingerprint(App.data) !== fingerprint(theirs);
     }
     if (!dek) return needPassphrase('set');
 
@@ -260,10 +284,37 @@
       if (!pushed.ok) return syncFailed(pushed);
       App.replaceKeyId = null;
     }
+    await syncNotify(account, pulled.data.notify);
+    if (!current()) return false;
     if (unsynced() === seq) ls.remove(DIRTY_KEY); else App.again = true;
     App.lock = null;
     setSync('ok');
     return true;
+  }
+
+  // ── Notifications ───────────────────────────────────────────────
+  // The Worker can't read the reminders, so it gets only the days to notify on.
+  // Every sync compares its copy with the merged data, so a check-in or an edit
+  // on any device moves the days, and an out-of-date device can't undo that.
+  async function syncNotify(account, theirs) {
+    const { on, time, tz, server, topic, token, url } = App.data.prefs.notify ?? {};
+    if (!on) {
+      if (theirs?.rev) await Auth.notify(account, 'DELETE', 'notify');
+      App.notify = { state: '', error: '' };
+      return;
+    }
+    // "Today" is in the chosen timezone, so that all devices agree on the days.
+    const wanted = { time, tz, server, topic, token, url, dates: Reminders.sendDays(App.data, Reminders.todayIn(tz), usualPeriod()) };
+    const rev = [...new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode(JSON.stringify(wanted))))].map(b => b.toString(16).padStart(2, '0')).join('');
+    if (theirs?.rev !== rev) {
+      const saved = await Auth.notify(account, 'PUT', 'notify', { ...wanted, rev });
+      if (!saved.ok) {
+        const old = saved.status === 404 && !theirs;
+        App.notify = { state: 'failed', error: old ? 'Your Worker needs the new worker.js before it can send notifications.' : saved.data?.error || 'Your Worker couldn’t be reached to update notifications.' };
+        return;
+      }
+    }
+    App.notify = { state: 'on', error: theirs?.error ? `The last notification failed. ${theirs.error}.` : '' };
   }
 
   function syncFailed({ status, data }) {
@@ -370,6 +421,9 @@
   // Off unless turned on in Settings. Off only hides check-ins; they stay saved and synced.
   const CHECKINS_PREF = 'show-checkins';
   const showsCheckins = () => App.data.prefs[CHECKINS_PREF]?.on === true;
+  // The usual nudge period in days, or 0 while nudges are off. They count from
+  // check-ins, so they need those turned on too.
+  const usualPeriod = () => (showsCheckins() && App.data.prefs.nudges?.on ? App.data.prefs.nudges.days : 0);
   const kind = c => (c?.check && c.x ? 'both' : c?.check ? 'check' : c?.x ? 'x' : '');
 
   function render() {
@@ -406,7 +460,8 @@
     }
     renderEntries(now);
     renderPeople();
-    $('show-checkins').checked = showsCheckins();   // may have changed on another device
+    renderReminders();
+    renderPeopleSettings();
   }
 
   function dayTile(key, number, count, now) {
@@ -628,7 +683,7 @@
   });
 
   // ── Contacts ────────────────────────────────────────────────────
-  let page = 'calendar';     // calendar | contacts | contact
+  let page = 'calendar';     // calendar | contacts | contact | reminders
   let openContact = '';      // id of the contact whose page is open
   let editing = null;        // the contact in the dialog, or null for a new one
 
@@ -636,14 +691,17 @@
   function route() {
     const hash = location.hash.slice(1);
     openContact = hash.startsWith('contact-') ? hash.slice(8) : '';
-    page = openContact ? 'contact' : hash === 'contacts' ? 'contacts' : 'calendar';
+    page = openContact ? 'contact' : ['contacts', 'reminders'].includes(hash) ? hash : 'calendar';
     if (page === 'contact' && !App.data.contacts[openContact]) { location.replace('#contacts'); return; }
-    for (const p of ['calendar', 'contacts', 'contact']) $(`view-${p}`).hidden = $(`head-${p}`).hidden = p !== page;
+    for (const p of ['calendar', 'contacts', 'contact', 'reminders']) $(`view-${p}`).hidden = $(`head-${p}`).hidden = p !== page;
     for (const t of ['calendar', 'contacts']) {
-      if ((page === 'calendar') === (t === 'calendar')) $(`tab-${t}`).setAttribute('aria-current', 'page');
+      if (t === 'calendar' ? page === t : page.startsWith('contact')) $(`tab-${t}`).setAttribute('aria-current', 'page');
       else $(`tab-${t}`).removeAttribute('aria-current');
     }
+    if (page === 'reminders') $('open-reminders').setAttribute('aria-current', 'page');
+    else $('open-reminders').removeAttribute('aria-current');
     renderPeople();
+    renderReminders();
     scrollTo(0, 0);
   }
   addEventListener('hashchange', route);
@@ -676,6 +734,14 @@
     $('check-in').hidden = !shown;
     $('contact-name').textContent = c.name;
     $('contact-about').textContent = about(c);
+    const dates = remindersOf(c.id).map(r => {
+      const next = Reminders.next(r, today());
+      return el('li', {}, [Reminders.title(r, c.name), format(fromKey(next), { month: 'long', day: 'numeric' }), Reminders.age(r, next).toLowerCase()].filter(Boolean).join(' · '));
+    });
+    const n = usualPeriod() && Reminders.nudge(c, App.data.checkins, usualPeriod());
+    if (n) dates.push(el('li', {}, `Nudge after ${Reminders.PERIODS[n.every]} without a check-in`));
+    $('contact-dates').replaceChildren(...dates);
+    $('contact-dates').hidden = !dates.length;
     const figure = (type, n, label) => el('div', {}, el('b', {}, el('i', { className: `dot ${type}` }), String(n)), label);
     $('figures').replaceChildren(
       figure('check', mine.filter(e => e.type === 'check').length, 'asked about you'),
@@ -688,6 +754,69 @@
       : [el('li', { className: 'soft', textContent: 'Nothing recorded with them yet.' })]));
   }
 
+  const remindersOf = id => Object.values(App.data.reminders).filter(r => r.person === id)
+    .sort((a, b) => a.month - b.month || a.day - b.day);
+  function periodOptions() { return Object.entries(Reminders.PERIODS).map(([days, name]) => new Option(name, days)); }
+
+  // One reminder in the contact dialog. Fixed rows are offered to everyone and
+  // are ignored while empty; the others have a type to choose and can be removed.
+  function reminderRow(r, fixed = false) {
+    const field = (tag, name, label, ...children) => {
+      const node = el(tag, { name }, ...children);
+      node.setAttribute('aria-label', label);
+      return node;
+    };
+    const months = Array.from({ length: 12 }, (_, m) => new Option(format(new Date(2024, m, 1), { month: 'short' }), m + 1));
+    const month = field('select', 'month', 'Month', new Option('Month', ''), ...months);
+    const day = field('select', 'day', 'Day', new Option('Day', ''), ...Array.from({ length: 31 }, (_, d) => new Option(d + 1, d + 1)));
+    const year = field('input', 'year', 'Year, optional');
+    Object.assign(year, { inputMode: 'numeric', maxLength: 4, placeholder: 'Year', autocomplete: 'off' });
+    const notice = field('select', 'notice', 'Advance notice', ...Object.entries(Reminders.NOTICES).map(([days, name]) => new Option(name, days)));
+    const type = field('select', 'type', 'Type of reminder', ...Object.entries(Reminders.TYPES).map(([id, name]) => new Option(name, id)));
+    const label = field('input', 'label', 'Reason');
+    Object.assign(label, { maxLength: 80, placeholder: 'What’s the occasion?', autocomplete: 'off' });
+    const remove = el('button', { type: 'button', className: 'link', textContent: 'Remove' });
+    const row = el('fieldset', { className: 'reminder' },
+      fixed ? el('legend', { textContent: Reminders.TYPES[r.type] }) : el('div', { className: 'field-row' }, type, remove),
+      label, el('div', { className: 'when' }, month, day, year), notice, el('p', { className: 'hint', textContent: 'In years without a February 29, this falls on February 28.' }));
+    row.dataset.id = r.id ?? '';
+    row.dataset.type = r.type;
+    if (!fixed) row.setAttribute('aria-label', 'Reminder');
+    type.value = r.type;
+    label.value = r.label ?? '';
+    month.value = r.month ?? '';
+    day.value = r.day ?? '';
+    year.value = r.year || '';
+    notice.value = r.notice ?? 0;
+    const show = () => {
+      label.hidden = type.value !== 'custom';
+      notice.hidden = fixed && !month.value && !day.value;
+      row.lastChild.hidden = !(month.value === '2' && day.value === '29');
+    };
+    row.addEventListener('change', show);
+    remove.addEventListener('click', () => { row.remove(); $('c-add-reminder').focus(); });
+    show();
+    return row;
+  }
+
+  // The reminders in the dialog, or throws a message to show.
+  function readReminders(person) {
+    return [...$('c-reminders').children].flatMap(row => {
+      const [type, label, month, day, year, notice] = ['type', 'label', 'month', 'day', 'year', 'notice']
+        .map(name => row.querySelector(`[name=${name}]`)?.value.trim());
+      const fixed = row.querySelector('legend');
+      if (fixed && !month && !day && !year) return [];
+      const kind = fixed ? row.dataset.type : type;
+      const name = Reminders.TYPES[kind].toLowerCase();
+      if (kind === 'custom' && !label) throw new Error('Say what the custom reminder is for, or remove it.');
+      if (!month || !day) throw new Error(`Choose a month and a day for the ${kind === 'custom' ? `“${label}” reminder` : name}.`);
+      if (year && (!/^\d{4}$/.test(year) || Number(year) < 1800 || Number(year) > new Date().getFullYear())) throw new Error(`Enter the ${name} year as four digits, up to this year, or leave it empty.`);
+      const r = { id: row.dataset.id || crypto.randomUUID(), person, type: kind, label: kind === 'custom' ? label : '', month: Number(month), day: Number(day), year: Number(year || 0), notice: Number(notice) };
+      if (!Reminders.valid(r)) throw new Error(`There is no ${format(new Date(2024, r.month - 1, 1), { month: 'long' })} ${r.day}${r.year ? ` in ${r.year}` : ''}.`);
+      return [r];
+    });
+  }
+
   function editContact(contact) {
     editing = contact;
     $('contact-title').textContent = contact ? 'Edit contact' : 'New contact';
@@ -696,11 +825,29 @@
     $('c-style').value = contact?.style ?? '';
     const known = ['Partner', 'Parent', 'Sibling', 'Child', 'Friend', 'Coworker', 'Neighbor', ...contacts().map(c => c.relationship)];
     $('relationships').replaceChildren(...[...new Set(known.filter(Boolean))].map(value => el('option', { value })));
+    const saved = contact ? remindersOf(contact.id) : [], rows = [];
+    for (const type of ['birthday', 'anniversary']) {   // always offered; any others are added
+      const i = saved.findIndex(r => r.type === type);
+      rows.push(reminderRow({ type, ...(i < 0 ? {} : saved.splice(i, 1)[0]) }, true));
+    }
+    $('c-reminders').replaceChildren(...rows, ...saved.map(r => reminderRow(r)));
+    $('c-nudge-field').hidden = !usualPeriod();
+    $('c-nudge').checked = !!contact?.nudge;
+    $('c-every').options[0].text = `Usual period (${Reminders.PERIODS[usualPeriod() || 30]})`;
+    $('c-every').value = contact?.every || '';
+    $('c-every').hidden = !contact?.nudge;
     $('contact-delete').hidden = !contact;
     $('contact-error').textContent = '';
     openModal('contact-dialog');
   }
   $('c-style').append(new Option('Not set', ''), ...Object.entries(STYLES).map(([value, name]) => new Option(name, value)));
+  $('c-every').append(new Option('', ''), ...periodOptions());
+  $('c-nudge').addEventListener('change', e => { $('c-every').hidden = !e.target.checked; });
+  $('c-add-reminder').addEventListener('click', () => {
+    const row = reminderRow({ type: 'custom' });
+    $('c-reminders').append(row);
+    row.querySelector('select').focus();
+  });
   $('new-contact').addEventListener('click', () => editContact(null));
   $('edit-contact').addEventListener('click', () => editContact(App.data.contacts[openContact]));
   $('contact-cancel').addEventListener('click', () => closeModal('contact-dialog'));
@@ -716,8 +863,23 @@
       $('contact-error').textContent = `You already have ${name}${relationship ? ` (${relationship})` : ''}. Add a relationship or an initial to tell them apart.`;
       return;
     }
-    const contact = { id: editing?.id ?? crypto.randomUUID(), name, relationship, style: $('c-style').value };
-    if (!commit(d => put(d, 'contacts', contact))) { $('contact-error').textContent = SAVE_ERROR; return; }
+    const id = editing?.id ?? crypto.randomUUID(), before = editing ? App.data.contacts[id] ?? editing : {};
+    const contact = { ...before, id, name, relationship, style: $('c-style').value };
+    if (!$('c-nudge-field').hidden) {
+      contact.nudge = $('c-nudge').checked ? before.nudge || today() : '';
+      contact.every = Number($('c-every').value);
+    }
+    let reminders;
+    try { reminders = readReminders(id); } catch (err) { $('contact-error').textContent = err.message; return; }
+    const ok = commit(d => {
+      put(d, 'contacts', contact);
+      for (const r of remindersOf(id)) if (!reminders.some(kept => kept.id === r.id)) drop(d, 'reminders', r.id);
+      for (const r of reminders) {
+        const { updatedAt, ...had } = d.reminders[r.id] ?? {};
+        if (JSON.stringify(had) !== JSON.stringify(r)) put(d, 'reminders', r);
+      }
+    });
+    if (!ok) { $('contact-error').textContent = SAVE_ERROR; return; }
     closeModal('contact-dialog');
     if (!editing) location.hash = `contact-${contact.id}`;
   });
@@ -727,13 +889,54 @@
     closeModal('contact-dialog');
     const kept = count ? `${count === 1 ? 'The entry' : `The ${count} entries`} about them will stay in your calendar without a name. ` : '';
     const theirs = () => Object.values(App.data.checkins).filter(r => r.person === contact.id);
-    const lost = theirs().length ? `Your check-ins with them${showsCheckins() ? '' : ', which are hidden now,'} will be deleted.` : '';
-    if (!await confirmFirst(`Delete ${contact.name}?`, `${kept}${lost}`.trim(), 'Delete')) return;
+    const reminders = remindersOf(contact.id);
+    const lost = theirs().length ? `Your check-ins with them${showsCheckins() ? '' : ', which are hidden now,'} will be deleted. ` : '';
+    const dates = reminders.length ? 'Their reminders will be deleted.' : '';
+    if (!await confirmFirst(`Delete ${contact.name}?`, `${kept}${lost}${dates}`.trim(), 'Delete')) return;
     const checkins = theirs();
-    const ok = commit(d => { drop(d, 'contacts', contact.id); for (const r of checkins) drop(d, 'checkins', r.id); });
+    const ok = commit(d => { drop(d, 'contacts', contact.id); for (const r of checkins) drop(d, 'checkins', r.id); for (const r of reminders) drop(d, 'reminders', r.id); });
     if (!ok) { toast(SAVE_ERROR); return; }
-    undoable(`Deleted ${contact.name}`, d => { put(d, 'contacts', contact); for (const r of checkins) put(d, 'checkins', r); });
+    undoable(`Deleted ${contact.name}`, d => { put(d, 'contacts', contact); for (const r of checkins) put(d, 'checkins', r); for (const r of reminders) put(d, 'reminders', r); });
   });
+
+  // ── Reminders screen ────────────────────────────────────────────
+  // The dot shows until every item has been seen on some device.
+  const ago = n => (n === 1 ? 'Yesterday' : `${n} days ago`);
+  const unseen = items => { const seen = new Set(App.data.prefs.seen?.keys); return items.filter(i => !seen.has(i.key)); };
+
+  function reminderItem(item) {
+    const name = App.data.contacts[item.person].name, r = item.reminder;
+    const heading = r ? Reminders.title(r, name) : `Check in on ${name}`;
+    const detail = !r ? (item.last ? `Your last check-in was ${item.since} days ago` : `No check-ins in the ${item.since} days since you turned nudges on`)
+      : [{ soon: item.away === 1 ? 'Tomorrow' : `In ${item.away} days`, past: ago(item.away) }[item.kind], Reminders.age(r, item.day)].filter(Boolean).join(' · ');
+    const date = fromKey(item.day);
+    const tile = r ? el('span', { className: `tile${item.kind === 'today' ? ' now' : ''}` }, el('small', { textContent: format(date, { month: 'short' }) }), String(date.getDate()))
+      : el('span', { className: 'tile' }, el('i', { className: 'dot out' }));
+    return el('li', {}, el('a', { href: `#contact-${item.person}` }, tile, el('span', {}, el('strong', { textContent: heading }), el('span', { className: 'soft', textContent: detail }))));
+  }
+
+  function renderReminders() {
+    const now = today(), items = Reminders.due(App.data, now, usualPeriod()), fresh = unseen(items);
+    $('open-reminders').classList.toggle('new', fresh.length > 0);
+    $('open-reminders').setAttribute('aria-label', fresh.length ? `Reminders, ${fresh.length} new` : 'Reminders');
+    if (page !== 'reminders') return;
+    const later = Reminders.upcoming(App.data, now, 5);
+    const sections = [
+      ['Today', items.filter(i => i.kind === 'today'), 'Nothing today.'],
+      ['Coming up', items.filter(i => i.kind === 'soon')],
+      ['It’s been a while', items.filter(i => i.kind === 'nudge')],
+      ['Just passed', items.filter(i => i.kind === 'past')],
+      ['Later', later, Object.keys(App.data.reminders).length ? '' : 'Add birthdays, anniversaries and other dates from a contact’s Edit button.'],
+    ];
+    $('reminder-list').replaceChildren(...sections.flatMap(([title, list, empty]) => (list.length || empty
+      ? [el('h2', { textContent: title }), list.length ? el('ul', { className: 'due' }, ...list.map(reminderItem)) : el('p', { className: 'soft', textContent: empty })] : [])));
+    $('notify-problem').textContent = App.notify.error;
+    if (fresh.length && !document.hidden) {
+      // Kept as a list that only grows, so two devices never undo each other.
+      const old = Reminders.add(now, -60), kept = (App.data.prefs.seen?.keys ?? []).filter(k => k.split(':')[1] > old);
+      commit(d => put(d, 'prefs', { id: 'seen', on: true, keys: [...new Set([...kept, ...items.map(i => i.key)])] }));
+    }
+  }
 
   // ── Passphrase ──────────────────────────────────────────────────
   const PASS_TEXT = {
@@ -811,6 +1014,7 @@
   // ── Settings ────────────────────────────────────────────────────
   function renderSettings() {
     const d = App.data, g = d.linkedGoogle, token = d.authMethod === 'token';
+    $('app-version').textContent = `Version ${APP_VERSION}`;
     $('settings-account').textContent = isGuest() ? 'No account. Everything stays in this browser.'
       : token ? 'Token account.' : `Google account${g?.email ? `: ${g.email}` : ''}.`;
     const show = {
@@ -830,7 +1034,7 @@
       $(b.dataset.panel).hidden = b.dataset.panel !== id;
     }
   }
-  function openSettings() { renderSettings(); showPanel('panel-general'); openModal('settings'); }
+  function openSettings() { renderSettings(); renderNotify(); showPanel('panel-general'); openModal('settings'); }
 
   $('settings-tabs').addEventListener('click', e => { if (e.target.dataset.panel) showPanel(e.target.dataset.panel); });
 
@@ -843,6 +1047,95 @@
     const on = e.target.checked;
     if (!commit(d => put(d, 'prefs', { id: CHECKINS_PREF, on }))) { e.target.checked = !on; toast(SAVE_ERROR); }
   });
+
+  // ── Settings: People ────────────────────────────────────────────
+  // May change on another device while Settings is open.
+  function renderPeopleSettings() {
+    const { on = false, days = 30 } = App.data.prefs.nudges ?? {};
+    $('show-checkins').checked = showsCheckins();
+    $('show-nudges').checked = on;
+    $('show-nudges').disabled = !showsCheckins();
+    $('nudge-period').hidden = !usualPeriod();
+    $('nudge-days').value = days;
+  }
+  $('nudge-days').append(...periodOptions());
+  function saveNudges() {
+    const pref = { id: 'nudges', on: $('show-nudges').checked, days: Number($('nudge-days').value) };
+    if (!commit(d => put(d, 'prefs', pref))) { renderPeopleSettings(); toast(SAVE_ERROR); }
+  }
+  $('show-nudges').addEventListener('change', saveNudges);
+  $('nudge-days').addEventListener('change', saveNudges);
+
+  const deviceZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const newTopic = () => 'consideration-' + [...random(20)].map(b => 'abcdefghijklmnopqrstuvwxyz234567'[b % 32]).join('');
+  let suggestedTopic = '';   // kept until the page closes, so that it doesn't change before it's saved
+
+  function notifyStatus(text, bad = false) {
+    $('n-status').textContent = text;
+    $('n-status').classList.toggle('error', bad);
+  }
+  function describeNotify() {
+    const p = App.data.prefs.notify;
+    if (!p?.on) return notifyStatus('');
+    if (App.notify.error) return notifyStatus(App.notify.error, true);
+    const [h, m] = p.time.split(':').map(Number);
+    notifyStatus(App.notify.state === 'on' ? `On, at ${new Date(2024, 0, 1, h, m).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}.` : 'Saved. It starts once this device syncs.');
+  }
+  function renderNotify() {
+    const p = App.data.prefs.notify ?? {}, zone = p.tz || deviceZone();
+    $('notify-guest').hidden = !isGuest();
+    $('notify-form').hidden = isGuest();
+    $('n-on').checked = !!p.on;
+    $('n-fields').hidden = !p.on;
+    $('n-save').hidden = !p.on;
+    $('n-time').value = p.time || '09:00';
+    let zones = [];
+    try { zones = Intl.supportedValuesOf('timeZone'); } catch { /* older browser: offer only this one */ }
+    $('n-zone').replaceChildren(...[...new Set([zone, deviceZone(), ...zones])].map(z => new Option(z.replaceAll('_', ' '), z)));
+    $('n-zone').value = zone;
+    $('n-server').value = p.server || 'https://ntfy.sh';
+    $('n-topic').value = p.topic || (suggestedTopic ||= newTopic());
+    $('n-token').value = p.token ?? '';
+    describeNotify();
+  }
+  const readNotify = () => ({
+    id: 'notify', on: $('n-on').checked, time: $('n-time').value, tz: $('n-zone').value, server: $('n-server').value.trim(),
+    topic: $('n-topic').value.trim(), token: $('n-token').value.trim(), url: `${location.origin}${location.pathname}#reminders`,
+  });
+  // The Worker checks these too. This catches slips before anything is saved.
+  function checkNotify(n) {
+    if (!n.time) return 'Choose a time.';
+    if (!/^https:\/\/[^/\s]+/.test(n.server)) return 'The ntfy server’s address must start with https://';
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(n.topic)) return 'The topic can only have letters, numbers, - and _.';
+    return '';
+  }
+  async function saveNotify() {
+    const n = readNotify(), wrong = n.on && checkNotify(n);
+    if (wrong) return notifyStatus(wrong, true);
+    if (!commit(d => put(d, 'prefs', n))) return notifyStatus(SAVE_ERROR, true);
+    notifyStatus('Saving…');
+    clearTimeout(App.pushTimer);
+    await App.running;   // that sync may have started before this change
+    await syncNow();
+    describeNotify();
+  }
+  $('n-on').addEventListener('change', () => {
+    $('n-fields').hidden = $('n-save').hidden = !$('n-on').checked;
+    if (App.data.prefs.notify?.on && !$('n-on').checked) saveNotify(); else notifyStatus('');
+  });
+  $('notify-form').addEventListener('submit', e => { e.preventDefault(); saveNotify(); });
+  $('n-copy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText($('n-topic').value); toast('Topic copied.'); } catch { toast('Couldn’t copy. Select the topic and copy it by hand.'); }
+  });
+  $('n-test').addEventListener('click', async () => {
+    const n = readNotify(), wrong = checkNotify(n);
+    if (wrong) return notifyStatus(wrong, true);
+    notifyStatus('Sending…');
+    const r = await Auth.notify(App.data, 'POST', 'test', n);
+    if (r.ok) return notifyStatus('Test sent. It should reach your ntfy app in a moment.');
+    notifyStatus(r.status === 404 ? 'Your Worker needs the new worker.js before it can send notifications.' : r.data.error || 'Couldn’t reach your Worker.', true);
+  });
+
   $('settings-sync').addEventListener('click', manualSync);
   $('token-copy').addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(App.data.userToken); toast('Token copied.'); } catch { toast('Couldn’t copy. Select the token and copy it by hand.'); }
@@ -877,9 +1170,10 @@
   $('settings-switch').addEventListener('click', async () => {
     closeModal('settings');
     const token = App.data.authMethod === 'token';
+    const notified = App.data.prefs.notify?.on ? '\n\nDaily notifications will keep coming. To stop them, turn them off in Settings first.' : '';
     const warning = unsynced() ? '\n\nSome changes here haven’t synced yet and will be lost.' : '';
     if (!await confirmFirst('Remove account from this device?',
-      `This clears the calendar from this browser. The synced copy stays on your Worker. ${token ? 'To get back in you’ll need your token and passphrase, so save them first.' : 'To get back in, sign in with Google and enter your passphrase.'}${warning}`,
+      `This clears the calendar from this browser. The synced copy stays on your Worker. ${token ? 'To get back in you’ll need your token and passphrase, so save them first.' : 'To get back in, sign in with Google and enter your passphrase.'}${notified}${warning}`,
       'Remove')) return;
     clearTimeout(App.pushTimer);
     App.data = guestData();
@@ -894,7 +1188,7 @@
 
   $('backup-download').addEventListener('click', () => {
     const list = entries().sort((a, b) => a.day.localeCompare(b.day) || a.at.localeCompare(b.at)).map(e => ({ ...e, name: contactOf(e)?.name ?? '' }));
-    const url = URL.createObjectURL(new Blob([JSON.stringify({ app: 'Consideration Calendar', exportedAt: new Date().toISOString(), entries: list, contacts: contacts(), checkins: Object.values(App.data.checkins) }, null, 2)], { type: 'application/json' }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify({ app: 'Consideration Calendar', exportedAt: new Date().toISOString(), entries: list, contacts: contacts(), checkins: Object.values(App.data.checkins), reminders: Object.values(App.data.reminders) }, null, 2)], { type: 'application/json' }));
     el('a', { href: url, download: `consideration-calendar-${today()}.json` }).click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
@@ -956,13 +1250,14 @@
     el('span', { textContent: format(new Date(2026, 0, 4 + i), { weekday: 'short' }) })));
 
   let stored = ls.get(DATA_KEY);
-  // Bring version 1 data over. It moves to a new key because a version 1 page
-  // left open in another tab would save over it without the contacts.
-  const v1 = ls.get(V1_KEY);
-  if (isObj(v1)) {
-    const same = !isObj(stored) || (stored.authMethod === v1.authMethod && stored.userToken === v1.userToken);
-    if (same) stored = { ...v1, ...stored, ...merge(v1, stored ?? {}) };
-    if (!same || ls.set(DATA_KEY, stored)) ls.remove(V1_KEY);
+  // Bring older data over. It moves to a new key because an older version left
+  // open in another tab would save over it without what this version added.
+  for (const key of OLD_KEYS) {
+    const old = ls.get(key);
+    if (!isObj(old)) continue;
+    const same = !isObj(stored) || (stored.authMethod === old.authMethod && stored.userToken === old.userToken);
+    if (same) stored = { ...old, ...stored, ...merge(old, stored ?? {}) };
+    if (!same || ls.set(DATA_KEY, stored)) ls.remove(key);
   }
   if (isObj(stored)) {
     App.data = {

@@ -76,6 +76,12 @@ const Auth = (() => {
     return request(account.workerUrl, method, `/storage/${encodeURIComponent(await accountId(account))}/profile`, { account, body: envelope });
   }
 
+  // What the Worker needs for notifications, which is not encrypted.
+  // route: 'notify' to save (PUT) or stop (DELETE), 'test' to send one (POST).
+  async function notify(account, method, route, body) {
+    return request(account.workerUrl, method, `/storage/${encodeURIComponent(await accountId(account))}/${route}`, { account, body });
+  }
+
   async function register(account) {
     return request(account.workerUrl, 'POST', '/auth/register', { body: { id: await accountId(account), signingKey: await signingKey(account) } });
   }
@@ -276,7 +282,7 @@ const Auth = (() => {
 
   return {
     init(h) { host = h; },
-    connect, profile, register, revokeEverywhere, setGoogleKey, getGoogleKey,
+    connect, profile, notify, register, revokeEverywhere, setGoogleKey, getGoogleKey,
     showSetup, showReauth, showUpgrade,
   };
 })();

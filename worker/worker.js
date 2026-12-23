@@ -1,5 +1,5 @@
 /**
- * Consideration Calendar — Cloudflare Worker (sign-in and sync)
+ * Consideration Calendar — Cloudflare Worker (sign-in, sync and daily notifications)
  *
  * Paste this into a Worker in the Cloudflare dashboard. Nothing private belongs
  * in this file; everything specific to your setup is a binding or variable:
@@ -7,6 +7,8 @@
  *   CONSIDERATION_KV   KV namespace binding. Holds accounts and encrypted data.
  *   ALLOWED_ORIGINS    Comma-separated sites allowed to call this Worker.
  *   GOOGLE_CLIENT_ID   Google OAuth client ID. Only needed for Google sign-in.
+ *
+ * Notifications also need a Cron Trigger that runs every 5 minutes. See README.md.
  *
  * Routes:
  *   GET  /, /ping              Health check
@@ -17,6 +19,9 @@
  *   POST /auth/revokekeys      Sign a Google account out on every device
  *   GET  /storage/:id/profile  Read the encrypted copy  (signed)
  *   PUT  /storage/:id/profile  Write the encrypted copy (signed)
+ *   PUT  /storage/:id/notify   Set what to notify about (signed)
+ *   DELETE /storage/:id/notify Stop notifying            (signed)
+ *   POST /storage/:id/test     Send a test notification  (signed)
  *
  * Account ids:
  *   google:{sub}    Google accounts
@@ -25,8 +30,12 @@
  * KV keys:
  *   user:{id}:profile   Encrypted envelope
  *   key:{id}            Signing key
+ *   notify:{id}         NOT encrypted, because this Worker has to act on it:
+ *                       dates, time, timezone, ntfy server, topic and token.
+ *                       It never holds names, reasons or kinds of reminder.
+ *   sent:{id}           Day of the last notification, and the last failure
  *   migrated:{id}       Left behind when a token account moves to Google
- *   rl:{ip}             Sign-in rate limit
+ *   rl:{ip}, rl:{id}    Rate limits for sign-in and test notifications
  */
 
 const HMAC_SALT      = 'consideration-hmac-v1';   // must match js/auth.js; never change after deployment
@@ -35,6 +44,9 @@ const MAX_BODY       = 2 * 1024 * 1024;
 const CLOCK_SKEW_MS  = 5 * 60 * 1000;
 const AUTH_LIMIT     = 30;                        // sign-in requests per IP per hour
 const STORAGE_LIMIT  = 120;                       // storage requests per IP per minute
+const TEST_LIMIT     = 20;                        // test notifications per account per hour
+const MAX_DATES      = 400;
+const RETRY_MINUTES  = 60;                        // how late a missed or failed notification may still go out
 
 const enc = new TextEncoder();
 
@@ -55,16 +67,18 @@ const isTokenId  = id => /^c1[A-Za-z0-9_-]{43}$/.test(id);
 const profileKey  = id => `user:${id}:profile`;
 const signingKey  = id => `key:${id}`;
 const migratedKey = id => `migrated:${id}`;
+const notifyKey   = id => `notify:${id}`;
+const sentKey     = id => `sent:${id}`;
 
 // ── Rate limits ────────────────────────────────────────────────────────────
 
-// Sign-in: counted in KV, so it holds across Cloudflare locations.
-async function limitAuth(kv, ip) {
-  const key = `rl:${ip}`, now = Math.floor(Date.now() / 1000);
+// Counted in KV, so it holds across Cloudflare locations.
+async function limitHourly(kv, who, max, message) {
+  const key = `rl:${who}`, now = Math.floor(Date.now() / 1000);
   let hits = [];
   try { hits = JSON.parse(await kv.get(key) || '[]').filter(t => t > now - 3600); } catch {}
-  if (hits.length >= AUTH_LIMIT) {
-    throw new HttpError(429, 'Too many sign-in attempts. Try again later.', { 'Retry-After': String(hits[0] + 3600 - now) });
+  if (hits.length >= max) {
+    throw new HttpError(429, message, { 'Retry-After': String(hits[0] + 3600 - now) });
   }
   hits.push(now);
   // KV refuses rapid writes to one key. That must not block a real sign-in.
@@ -222,6 +236,11 @@ async function handleAuth(path, request, env, kv) {
     await kv.put(profileKey(id), envelope);
     const key = await mintKey(kv, id);
     await kv.put(migratedKey(from), '1');
+    const notify = await kv.get(notifyKey(from)), sent = await kv.get(sentKey(from));
+    if (notify) await kv.put(notifyKey(id), notify);
+    if (sent) await kv.put(sentKey(id), sent);
+    await kv.delete(notifyKey(from));
+    await kv.delete(sentKey(from));
     await kv.delete(profileKey(from));
     await kv.delete(signingKey(from));
     return { ok: true, id, profile, signingKey: key };
@@ -239,17 +258,19 @@ async function handleAuth(path, request, env, kv) {
 }
 
 async function handleStorage(path, request, kv) {
-  const match = path.match(/^\/storage\/([^/]+)\/profile$/);
+  const match = path.match(/^\/storage\/([^/]+)\/(profile|notify|test)$/);
   let id = '';
   try { id = decodeURIComponent(match?.[1] || ''); } catch {}
   if (!isGoogleId(id) && !isTokenId(id)) throw new HttpError(404, 'Not found');
   if (isTokenId(id)) await assertNotMigrated(kv, id);
+  if (match[2] !== 'profile') return handleNotify(match[2], id, request, kv);
 
   if (request.method === 'GET') {
     await requireSignature(request, kv, id, '');
     const value = await kv.get(profileKey(id));
     if (!value) throw new HttpError(404, 'Nothing synced yet');
-    return { value: JSON.parse(value) };
+    const notify = parse(await kv.get(notifyKey(id))), sent = parse(await kv.get(sentKey(id)));
+    return { value: JSON.parse(value), notify: { rev: notify?.rev ?? '', error: sent?.error ?? '' } };
   }
   if (request.method === 'PUT') {
     const { text, data } = await readBody(request);
@@ -260,7 +281,113 @@ async function handleStorage(path, request, kv) {
   throw new HttpError(405, 'Method not allowed');
 }
 
+// ── Notifications (ntfy) ───────────────────────────────────────────────────
+// The app works out the days, because only it can read the reminders. This
+// Worker learns that something is due on a day, and never what.
+
+const parse = text => { try { return JSON.parse(text); } catch { return null; } };
+const minutes = time => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+
+// The date and minute of the day in a timezone. Intl handles daylight saving.
+function localTime(timeZone, now) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(now).map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, minute: Number(p.hour) * 60 + Number(p.minute) };
+}
+
+// Keeps only the known fields, so nothing else can end up stored unencrypted.
+function cleanNotify(n) {
+  const bad = message => new HttpError(400, message);
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(n.time || '')) throw bad('Choose a time');
+  if (typeof n.tz !== 'string' || !n.tz) throw bad('Choose a timezone');
+  try { localTime(n.tz, 0); } catch { throw bad('Unknown timezone'); }
+  let server, url = '';
+  try { server = new URL(n.server); } catch { throw bad('Enter the ntfy server’s address'); }
+  if (server.protocol !== 'https:' || server.username || server.password) throw bad('The ntfy server’s address must start with https://');
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(n.topic || '')) throw bad('The topic can only have letters, numbers, - and _, up to 64');
+  if (typeof n.token !== 'string' || !/^[\x21-\x7e]{0,200}$/.test(n.token)) throw bad('That access token isn’t valid');
+  try {
+    const u = new URL(n.url);
+    if (u.protocol === 'https:' || u.hostname === 'localhost') url = u.href.slice(0, 300);
+  } catch { /* the notification just won't open the app */ }
+  const dates = [...new Set(Array.isArray(n.dates) ? n.dates : [])].filter(d => /^\d{4}-\d\d-\d\d$/.test(d)).sort().slice(0, MAX_DATES);
+  const rev = /^[0-9a-f]{64}$/.test(n.rev || '') ? n.rev : '';
+  return { time: n.time, tz: n.tz, server: (server.origin + server.pathname).replace(/\/+$/, ''), topic: n.topic, token: n.token, url, dates, rev };
+}
+
+// Resolves to '' if it was sent, or to what went wrong.
+async function sendNtfy(n, message) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (n.token) headers.Authorization = `Bearer ${n.token}`;
+  const body = { topic: n.topic, title: 'Consideration', message, ...(n.url && { click: n.url }) };
+  try {
+    const res = await fetch(`${n.server}/`, { method: 'POST', headers, body: JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(10000) });
+    if (res.ok) return '';
+    const why = parse((await res.text()).slice(0, 2000))?.error;
+    return `ntfy answered with an error (HTTP ${res.status})${typeof why === 'string' ? `: ${why.slice(0, 120)}` : ''}`;
+  } catch { return 'the ntfy server could not be reached'; }
+}
+
+async function handleNotify(route, id, request, kv) {
+  const { method } = request;
+  if (route === 'notify' && method === 'DELETE') {
+    await requireSignature(request, kv, id, '');
+    await kv.delete(notifyKey(id));
+    await kv.delete(sentKey(id));
+    return { ok: true };
+  }
+  if (method !== (route === 'notify' ? 'PUT' : 'POST')) throw new HttpError(405, 'Method not allowed');
+  const { text, data } = await readBody(request);
+  await requireSignature(request, kv, id, text);
+  const next = cleanNotify(data);
+
+  if (route === 'test') {
+    await limitHourly(kv, id, TEST_LIMIT, 'Too many tests. Try again later.');
+    const error = await sendNtfy(next, 'This is a test. Notifications are working.');
+    if (error) throw new HttpError(502, `Not sent: ${error}`);
+    return { ok: true };
+  }
+
+  // Something added for today after today's time waits for its next date. A
+  // notification that was already due and failed is still tried again.
+  const before = parse(await kv.get(notifyKey(id))), now = localTime(next.tz, Date.now());
+  const wasDue = before && before.dates.includes(now.date) && before.skip !== now.date;
+  next.skip = !wasDue && now.minute >= minutes(next.time) ? now.date : '';
+  await kv.put(notifyKey(id), JSON.stringify(next));
+  return { ok: true };
+}
+
+// Runs every few minutes. sent:{id} is a separate key so that this can never
+// overwrite dates the app is saving at the same moment.
+async function notifyAll(kv, time) {
+  let cursor;
+  do {
+    const page = await kv.list({ prefix: 'notify:', cursor });
+    for (const { name } of page.keys) {
+      const id = name.slice('notify:'.length);
+      try { await notifyOne(kv, id, time); } catch (e) { console.error('Notification failed:', e?.message); }
+    }
+    cursor = page.list_complete ? '' : page.cursor;
+  } while (cursor);
+}
+
+async function notifyOne(kv, id, time) {
+  const n = parse(await kv.get(notifyKey(id)));
+  if (!n) return;
+  const now = localTime(n.tz, time), late = now.minute - minutes(n.time);
+  if (late < 0 || late >= RETRY_MINUTES || n.skip === now.date || !n.dates.includes(now.date)) return;
+  const sent = parse(await kv.get(sentKey(id)));
+  if (sent?.date === now.date) return;   // one a day at most
+  const error = await sendNtfy(n, 'You have a reminder today.');
+  await kv.put(sentKey(id), JSON.stringify(error ? { date: sent?.date ?? '', error: `${now.date}: ${error}` } : { date: now.date, error: '' }));
+}
+
 export default {
+  async scheduled(event, env) {
+    if (env.CONSIDERATION_KV) await notifyAll(env.CONSIDERATION_KV, event.scheduledTime);
+  },
+
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if ((path === '/' || path === '/ping') && request.method === 'GET') {
@@ -272,7 +399,7 @@ export default {
     if (!allowed.includes(origin)) return json({ error: 'Origin not allowed' }, 403, { Vary: 'Origin' });
     const cors = {
       'Access-Control-Allow-Origin': origin,
-      'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, X-Timestamp, X-Signature',
       'Access-Control-Expose-Headers': 'Retry-After',
       'Access-Control-Max-Age': '86400',
@@ -289,7 +416,7 @@ export default {
       if (!kv) throw new HttpError(500, 'The CONSIDERATION_KV binding is missing');
       const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
       if (path.startsWith('/auth/') && request.method === 'POST') {
-        await limitAuth(kv, ip);
+        await limitHourly(kv, ip, AUTH_LIMIT, 'Too many sign-in attempts. Try again later.');
         return json(await handleAuth(path, request, env, kv), 200, cors);
       }
       if (path.startsWith('/storage/')) {
