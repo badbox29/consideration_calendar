@@ -165,7 +165,8 @@ h1 small{font-size:16px;font-weight:500;color:inherit;letter-spacing:0}
 .day{position:relative;display:flex;height:clamp(52px,7.2svh,62px);border-radius:12px;background:var(--tile);font-size:15px;font-weight:500}
 .day b{position:absolute;inset:6px 0 auto;font-weight:500;line-height:18px}
 .day.now b{font-weight:700;text-decoration:underline;text-decoration-thickness:3px;text-underline-offset:3px}
-.day:disabled{background:none;color:var(--muted);cursor:default}
+/* Days still to come: outlined, not filled */
+.day:disabled{background:none;box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--muted) 45%,var(--bg));color:var(--muted);cursor:default}
 .day.full{background:none;color:var(--on)}
 .day[aria-pressed=true]{outline:3px solid var(--accent);outline-offset:1px;z-index:1}
 .day.check{border-radius:var(--end)}.day.x{border-radius:4px}.day.both{border-radius:var(--mixend) 4px 4px var(--mixend)}
