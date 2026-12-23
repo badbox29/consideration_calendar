@@ -9,36 +9,49 @@
 <title>Consideration Calendar</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231b7f45'/%3E%3Cpath d='M8 17l5.5 5.5L24 10.5' stroke='%23fff' stroke-width='4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <meta name="theme-color" content="#ffdfe6">
-<link rel="stylesheet" href="css/styles.css">
-<script src="js/theme.js"></script>
+<link rel="stylesheet" href="css/styles.css?v=2.1">
+<script src="js/theme.js?v=2.0"></script>
 </head>
 <body>
 <svg hidden><symbol id="check" viewBox="0 0 24 24"><path d="M4 12.5l5.5 5.5L20 6.5"/></symbol><symbol id="x" viewBox="0 0 24 24"><path d="M5.5 5.5l13 13M18.5 5.5l-13 13"/></symbol></svg>
 <header id="band">
-  <div class="head">
+  <div class="bar">
+    <nav aria-label="Views"><a href="#calendar" id="tab-calendar">Calendar</a><a href="#contacts" id="tab-contacts">Contacts</a></nav>
+    <div class="tools">
+    <button type="button" id="open-how" title="How to use this app" aria-label="How to use this app"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.4a2.8 2.8 0 1 1 4.2 2.4c-1 .6-1.5 1.1-1.5 2.1M12 17.1v.1"/></svg><span>How to use this app</span></button>
+    <button type="button" id="open-mind" title="Keep this in mind" aria-label="Keep this in mind"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5S3 15.2 3 8.9A4.9 4.9 0 0 1 12 6.2a4.9 4.9 0 0 1 9 2.7c0 6.3-9 11.6-9 11.6z"/></svg><span>Keep this in mind</span></button>
+    <button type="button" id="open-settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h9M18 7h3M3 17h3M12 17h9"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></svg><span>Settings</span></button>
+  </div>
+  </div>
+  <div class="head" id="head-calendar">
     <h1 id="title" aria-live="polite"></h1>
     <button type="button" id="prev"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
     <button type="button" id="next"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
     <button type="button" id="zoom"></button>
   </div>
+  <div class="head people" id="head-contacts" hidden>
+    <h1>Contacts</h1>
+    <button type="button" id="new-contact" class="pill">+ New</button>
+  </div>
+  <div class="head person" id="head-contact" hidden>
+    <a href="#contacts" aria-label="All contacts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
+    <h1 id="contact-name"></h1>
+    <button type="button" id="edit-contact" class="pill">Edit</button>
+  </div>
 </header>
 <div id="banner" role="status" hidden><span id="banner-text"></span><button type="button" id="banner-button"></button></div>
 <main>
+<div class="cal" id="view-calendar">
   <section class="book" aria-labelledby="title">
     <div class="sums">
       <p id="sum"></p>
-      <div class="tools">
-        <button type="button" id="open-how" title="How to use this app" aria-label="How to use this app"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.4a2.8 2.8 0 1 1 4.2 2.4c-1 .6-1.5 1.1-1.5 2.1M12 17.1v.1"/></svg><span>How to use this app</span></button>
-        <button type="button" id="open-mind" title="Keep this in mind" aria-label="Keep this in mind"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5S3 15.2 3 8.9A4.9 4.9 0 0 1 12 6.2a4.9 4.9 0 0 1 9 2.7c0 6.3-9 11.6-9 11.6z"/></svg><span>Keep this in mind</span></button>
-        <button type="button" id="open-settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h9M18 7h3M3 17h3M12 17h9"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></svg><span>Settings</span></button>
-      </div>
     </div>
     <div id="month"><div class="week" id="week" aria-hidden="true"></div><div id="days"></div></div>
     <div id="year" hidden></div>
   </section>
   <section class="log" aria-labelledby="dayname">
     <h2 id="dayname"></h2>
-    <ul id="list"></ul>
+    <ul id="list" class="list"></ul>
     <button type="button" id="sync-state"></button>
   </section>
   <div class="dock">
@@ -48,12 +61,32 @@
       <button type="button" id="add-x" class="x" aria-label="Someone just wanted something"><svg aria-hidden="true"><use href="#x"/></svg></button>
     </div>
   </div>
+</div>
+
+<div class="page" id="view-contacts" hidden>
+  <ul id="people"></ul>
+</div>
+
+<div class="page" id="view-contact" hidden>
+  <p id="contact-about" class="soft"></p>
+  <div class="figures" id="figures"></div>
+  <button type="button" id="check-in" class="wide"><i class="dot out"></i>I checked in on them</button>
+  <h2>History</h2>
+  <ul id="history" class="list"></ul>
+</div>
 </main>
 
 <dialog id="write" aria-labelledby="ask">
   <form id="entry-form">
-    <h2 id="ask"></h2><p id="when"></p>
-    <textarea id="comment" maxlength="2000" aria-label="Comment" autocomplete="off" autofocus></textarea>
+    <div><h2 id="ask"></h2><p id="when"></p></div>
+    <div id="who-field">
+      <label for="who" id="who-label">Who was it? <span>Optional</span></label>
+      <input id="who" maxlength="80" autocomplete="off" autocapitalize="words" enterkeyhint="next" aria-describedby="who-hint">
+      <div id="who-options" role="group" aria-label="Contacts"></div>
+      <p id="who-hint" role="status"></p>
+    </div>
+    <div id="date-field"><label for="date">When</label><input type="date" id="date" required></div>
+    <div class="grow"><label for="comment" id="comment-label"></label><textarea id="comment" maxlength="2000" autocomplete="off"></textarea></div>
     <p id="err" role="alert"></p>
     <div class="acts"><button type="button" id="cancel">Cancel</button><button type="button" id="del">Delete</button><button id="ok">OK</button></div>
   </form>
@@ -66,7 +99,7 @@
     <ul>
       <li><strong>Tap the check</strong> when someone asks how you are and means it, before asking for anything or without asking at all.</li>
       <li><strong>Tap the X</strong> when someone asks for a favor or needs something, with no concern for you.</li>
-      <li><strong>Add a comment</strong> if you’d like to remember who it was and what was said, then tap OK.</li>
+      <li><strong>Say who it was and what was said</strong> if you’d like to, then tap OK. Both are optional. A name you haven’t used before is added to your contacts.</li>
     </ul>
     <p>Each day takes the color of what you recorded, and shows both if it had both. A number appears when there’s more than one.</p>
     <ul>
@@ -74,7 +107,8 @@
       <li><strong>Tap an entry</strong> to change or delete it.</li>
       <li><strong>Swipe or use the arrows</strong> to change months. <strong>Year</strong> shows all twelve at once.</li>
     </ul>
-    <p>Your entries stay in this browser unless you set up sync in Settings. Synced entries are encrypted with a passphrase only you know. Settings also has themes and a backup.</p>
+    <p><strong>Contacts</strong> gives each person a page with everything you’ve recorded about them. To keep track of your own side too, turn on <strong>Track when I check in on people</strong> in Settings. A button for it then appears on each contact’s page.</p>
+    <p>Everything stays in this browser unless you set up sync in Settings. Synced data is encrypted with a passphrase only you know. Settings also has themes and a backup.</p>
   </div>
   <div class="row"><button type="button" class="primary" data-close="how">Got it</button></div>
 </dialog>
@@ -88,6 +122,26 @@
     <p>Please don’t use what you see here to judge anyone unfairly or without context.</p>
   </div>
   <div class="row"><button type="button" class="primary" data-close="mind">Close</button></div>
+</dialog>
+
+<dialog class="modal" id="contact-dialog" aria-labelledby="contact-title">
+  <form id="contact-form" class="stack">
+    <h2 id="contact-title"></h2>
+    <label for="c-name">Name</label>
+    <input id="c-name" maxlength="80" autocomplete="off" autocapitalize="words" required autofocus>
+    <label for="c-relationship">Relationship</label>
+    <input id="c-relationship" maxlength="60" autocomplete="off" list="relationships" placeholder="Sister, coworker, neighbor…">
+    <datalist id="relationships"></datalist>
+    <label for="c-style">How they usually are with you</label>
+    <select id="c-style"></select>
+    <p class="hint">Their normal, so you can weigh a moment against it. A favor with no hello means less from someone who’s always reserved.</p>
+    <p id="contact-error" class="error" role="alert"></p>
+    <div class="row">
+      <button type="button" id="contact-delete" class="quiet">Delete</button>
+      <button type="button" id="contact-cancel" class="quiet">Cancel</button>
+      <button id="contact-save" class="primary">Save</button>
+    </div>
+  </form>
 </dialog>
 
 <!-- Account setup. js/auth.js fills it in. -->
@@ -140,6 +194,11 @@
     <button type="button" id="settings-signout-all" class="quiet wide">Sign out on all devices</button>
     <button type="button" id="settings-switch" class="quiet wide">Remove account from this device</button>
   </section>
+  <section class="stack">
+    <h3>Contacts</h3>
+    <label class="check-row"><input type="checkbox" id="show-checkins"> Track when I check in on people</label>
+    <p class="hint">Adds a button and a count to each contact’s page. Turning it off hides your check-ins without deleting them. This setting follows your account.</p>
+  </section>
   <section class="stack" id="settings-worker">
     <h3>Worker address</h3>
     <div class="field-row">
@@ -180,7 +239,7 @@
 
 <div id="toast" role="status" popover="manual"><span id="toast-text"></span><button type="button" id="toast-undo">Undo</button></div>
 
-<script src="js/auth.js"></script>
-<script src="js/app.js"></script>
+<script src="js/auth.js?v=2.0"></script>
+<script src="js/app.js?v=2.1"></script>
 </body>
 </html>

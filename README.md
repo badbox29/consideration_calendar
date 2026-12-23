@@ -7,6 +7,8 @@ A calendar for noticing who asks how you're doing, and means it, before they nee
 
 Tap a button, add a comment if you like, and tap **OK**. The day takes that color and shape, or is split between the two if it has both. Counts show when there is more than one of a kind, and always on mixed days. The selected day's entries show below the calendar; tap one to edit or delete it. With a past day selected, the buttons add to that day. The **Year** view shows twelve months at once.
 
+**Contacts** holds the people you record. Each has a name, a relationship and how they usually are with you, and a page with your history together: when they asked about you and when they only wanted something. **Settings → General → Track when I check in on people** adds your own check-ins to those pages. It is off to begin with, syncs with your account, and hides check-ins rather than deleting them when turned off. Naming someone on an entry is optional, and a new name is added to your contacts.
+
 **Settings → Look** has eleven themes, each with light and dark versions, and switches for how mixed days and checks are drawn. The choices are saved per browser.
 
 It is plain HTML, CSS and JavaScript with nothing to build. It works on its own in one browser. To sync across devices, add your own Cloudflare Worker and sign in with a token or Google.
@@ -55,11 +57,15 @@ Pick a token or Google, then choose a passphrase. On your other devices choose *
 
 **Save your token and passphrase.** Without the token you can't reach a token account from a new device, and nobody can recover a forgotten passphrase.
 
+## Updating
+
+Replace the site's files with the new ones and reload the app on every device. Data from version 1 moves over by itself, and the Worker doesn't need to change. When you change a CSS or JavaScript file, raise the `?v=` number after its name in `index.html` so browsers fetch the new copy.
+
 ## Security
 
-Entries are encrypted in the browser before they sync. The Worker refuses anything that isn't encrypted.
+Entries, contacts and check-ins are encrypted in the browser before they sync. The Worker refuses anything that isn't encrypted.
 
-- **Encryption.** Entries, including dates and types, are sealed with a random 256-bit key (AES-GCM). That key is sealed with one derived from your passphrase (PBKDF2-SHA256, 600,000 rounds). The passphrase is never stored or sent.
+- **Encryption.** Everything you record, including names, dates and types, is sealed with a random 256-bit key (AES-GCM). That key is sealed with one derived from your passphrase (PBKDF2-SHA256, 600,000 rounds). The passphrase is never stored or sent.
 - **Token accounts.** The token stays on your devices. The Worker sees a fingerprint of it and a signing key derived from it.
 - **Google accounts.** Google's ID token is checked once and not kept. The Worker then issues a random signing key, which **Sign out on all devices** cancels.
 - **Requests** are signed, expire after five minutes, and are accepted only from `ALLOWED_ORIGINS`.
@@ -68,7 +74,7 @@ What someone with access to the Worker or its storage can see: account ids, when
 
 What this doesn't protect against:
 
-- **Someone using your unlocked device or browser profile.** Entries, the token and the data key are stored there unencrypted.
+- **Someone using your unlocked device or browser profile.** Your data, the token and the data key are stored there unencrypted.
 - **Other pages on the same origin.** Every GitHub Pages site under one `you.github.io` address shares browser storage. Use a custom domain if you host pages there that you don't trust.
 - **Changed app code.** Anyone who can edit the published site could read what you type.
 - **An old passphrase that leaked.** Changing it doesn't re-encrypt copies someone already took.
